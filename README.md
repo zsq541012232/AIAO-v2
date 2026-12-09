@@ -141,7 +141,7 @@ PSF 对 [B,2,256,256]
 <data_dir>/
     IFimg{idx}.jpg      在焦 PSF
     DFimg{idx}.jpg      离焦 PSF
-    Zernike{idx}.csv    35 个 Zernike 系数（ANSI/OSA 排序），每行一个
+    ZerCof{idx}.txt     35 个 Zernike 系数（ANSI/OSA 排序），逗号或空白分隔
 ```
 
 默认预处理：`log1p` + resize 到 224×224（`--no_log` 可关闭）。

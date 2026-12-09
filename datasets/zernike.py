@@ -5,13 +5,12 @@
     <data_dir>/
         IFimg{idx}.jpg        在焦 PSF
         DFimg{idx}.jpg        离焦 PSF
-        Zernike{idx}.csv      35 个系数，每行一个
+        ZerCof{idx}.txt       35 个系数，逗号或空白分隔
 """
 import glob
 import os
 
 import numpy as np
-import pandas as pd
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
@@ -30,18 +29,18 @@ class Log1pTransform:
 
 
 def get_indices_from_dir(data_dir):
-    csv_files = glob.glob(os.path.join(data_dir, "Zernike*.csv"))
-    return [int(os.path.basename(f).replace("Zernike", "").replace(".csv", ""))
-            for f in csv_files]
+    files = glob.glob(os.path.join(data_dir, "ZerCof*.txt"))
+    return [int(os.path.basename(f).replace("ZerCof", "").replace(".txt", ""))
+            for f in files]
 
 
 def split_dataset(data_dir, test_size=0.1, val_size=0.1):
     """按样本索引切分训练 / 验证 / 测试集（固定随机种子）。"""
-    print(">>> [Step 1] Scanning directory for CSV files...")
+    print(">>> [Step 1] Scanning directory for label files...")
     indices = get_indices_from_dir(data_dir)
     print(f"    Found {len(indices)} samples in total.")
     if not indices:
-        raise FileNotFoundError(f"{data_dir} 下没有 Zernike*.csv")
+        raise FileNotFoundError(f"{data_dir} 下没有 ZerCof*.txt")
     train_idx, temp_idx = train_test_split(
         indices, test_size=(test_size + val_size), random_state=42)
     val_idx, test_idx = train_test_split(temp_idx, test_size=0.5, random_state=42)
@@ -50,8 +49,16 @@ def split_dataset(data_dir, test_size=0.1, val_size=0.1):
 
 
 def load_zernike_coeffs(filepath, num_modes=35):
-    df = pd.read_csv(filepath, header=None)
-    return df.values.flatten()[:num_modes]
+    """读取 txt 标签：逗号 / 空白分隔，跳过非数值（如表头）。"""
+    with open(filepath, "r", encoding="utf-8") as f:
+        tokens = f.read().replace(",", " ").split()
+    coeffs = []
+    for t in tokens:
+        try:
+            coeffs.append(float(t))
+        except ValueError:
+            continue
+    return np.asarray(coeffs[:num_modes], dtype=np.float32)
 
 
 def _build_transform(use_log_preprocess):
@@ -90,6 +97,6 @@ class ZernikeDataset(Dataset):
         stacked = np.stack(imgs, axis=-1)
         img_tensor = self.transform(stacked)
         coeffs = load_zernike_coeffs(
-            os.path.join(self.data_dir, f"Zernike{file_idx}.csv"), self.num_modes)
+            os.path.join(self.data_dir, f"ZerCof{file_idx}.txt"), self.num_modes)
         return img_tensor, torch.FloatTensor(coeffs)
 
