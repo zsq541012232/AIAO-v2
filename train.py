@@ -83,8 +83,7 @@ def parse_args():
 
     # Zernike 任务参数
     p.add_argument("--num_modes", type=int, default=35)
-    p.add_argument("--prefixes", type=str, default="imgIF,imgPoDF")
-    p.add_argument("--use_fixed_3channel", action="store_true")
+    p.add_argument("--prefixes", type=str, default="IFimg,DFimg")
     p.add_argument("--no_log", action="store_true", help="关闭 log1p 预处理")
 
     p.add_argument("--out_root", type=str, default=".")
@@ -126,8 +125,7 @@ def build_task(args):
         loaders = build_dataloaders(
             "zernike", data_dir=args.data_dir, batch_size=args.batch_size,
             num_workers=args.num_workers, num_modes=args.num_modes,
-            prefixes=prefixes, use_fixed_3channel=args.use_fixed_3channel,
-            use_log_preprocess=not args.no_log)
+            prefixes=prefixes, use_log_preprocess=not args.no_log)
         meta = loaders[3]
         loaders = loaders[:3]
 

@@ -5,7 +5,7 @@
 （generative_model.py / train_adapter.py 等）的 `from data_utils import ...` 继续可用。
 """
 from datasets import (HartmannDataset, HartmannSimDataset, Log1pTransform,
-                      ZernikeDataset, ZernikeDatasetFixed3Channel,
+                      ZernikeDataset,
                       get_zernike_indices as get_indices_from_dir,
                       load_slope_labels, load_zernike_coeffs,
                       split_hartmann_dataset, split_zernike_dataset)
@@ -19,7 +19,7 @@ def split_dataset(data_dir, test_size=0.1, val_size=0.1):
     return split_zernike_dataset(data_dir, test_size, val_size)
 
 
-__all__ = ["Log1pTransform", "ZernikeDataset", "ZernikeDatasetFixed3Channel",
+__all__ = ["Log1pTransform", "ZernikeDataset",
            "HartmannDataset", "HartmannSimDataset",
            "get_indices_from_dir", "load_zernike_coeffs", "load_slope_labels",
            "split_dataset"]

@@ -3,8 +3,8 @@
 
 数据目录约定（与 Zernike 数据集风格一致）：
     <data_dir>/
-        imgIF{idx}.jpg        在焦 PSF
-        imgPoDF{idx}.jpg      离焦 PSF
+        IFimg{idx}.jpg        在焦 PSF
+        DFimg{idx}.jpg        离焦 PSF
         Slope{idx}.csv        斜率标签，支持三种布局（自动识别）：
                               - 148 行 × 2 列
                               - 2 行 × 148 列
@@ -95,7 +95,7 @@ class HartmannDataset(Dataset):
                      传 0 表示不缩放）。必须与部署端 NORMALIZE_DIVISOR 相同。
     """
 
-    def __init__(self, data_dir, indices, prefixes=("imgIF", "imgPoDF"),
+    def __init__(self, data_dir, indices, prefixes=("IFimg", "DFimg"),
                  num_subap=148, image_size=None, img_scale=255.0):
         self.data_dir = data_dir
         self.indices = list(indices)

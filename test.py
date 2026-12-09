@@ -48,7 +48,7 @@ def parse_args():
     p.add_argument("--base_channels", type=int, default=64)
     p.add_argument("--num_subap", type=int, default=148)
     p.add_argument("--num_modes", type=int, default=35)
-    p.add_argument("--prefixes", type=str, default="imgIF,imgPoDF")
+    p.add_argument("--prefixes", type=str, default="IFimg,DFimg")
     p.add_argument("--image_size", type=int, default=256)
     p.add_argument("--img_scale", type=float, default=255.0,
                    help="实测图像读数缩放系数（x = raw / img_scale）；"
@@ -59,7 +59,6 @@ def parse_args():
     p.add_argument("--defocus", type=float, default=4.0)
     p.add_argument("--wavefront", type=float, default=0.4)
     p.add_argument("--no_shift", action="store_true")
-    p.add_argument("--use_fixed_3channel", action="store_true")
     p.add_argument("--no_log", action="store_true")
     p.add_argument("--num_visualize", type=int, default=10)
     p.add_argument("--out_root", type=str, default=".")
@@ -108,7 +107,7 @@ def main():
         args.task, data=args.data, data_dir=args.data_dir,
         batch_size=args.batch_size, num_workers=args.num_workers, seed=args.seed,
         prefixes=prefixes, image_size=args.image_size, n_test=args.n_test,
-        num_modes=args.num_modes, use_fixed_3channel=args.use_fixed_3channel,
+        num_modes=args.num_modes,
         use_log_preprocess=not args.no_log, **kw)
 
     # ---- 推理（含延迟）----

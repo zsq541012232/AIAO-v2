@@ -12,7 +12,7 @@ from .hartmann import (HartmannDataset, HartmannSimDataset, get_indices_from_dir
 from .simulate import (TurbulencePhaseScreen, compute_slope_labels,
                        make_simulated_dataset)
 from .zernike import (Log1pTransform, ZernikeDataset,
-                      ZernikeDatasetFixed3Channel, get_indices_from_dir as get_zernike_indices,
+                      get_indices_from_dir as get_zernike_indices,
                       load_zernike_coeffs, split_dataset as split_zernike_dataset)
 
 
@@ -57,7 +57,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
             if not data_dir:
                 raise ValueError("data='real' 需要提供 data_dir")
             num_subap = kwargs.get("num_subap", 148)
-            prefixes = kwargs.get("prefixes", ("imgIF", "imgPoDF"))
+            prefixes = kwargs.get("prefixes", ("IFimg", "DFimg"))
             image_size = kwargs.get("image_size")
             img_scale = kwargs.get("img_scale", 255.0)
             tr, va, te = split_hartmann_dataset(data_dir)
@@ -71,17 +71,12 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
         if not data_dir:
             raise ValueError("zernike 任务需要提供 data_dir")
         num_modes = kwargs.get("num_modes", 35)
-        prefixes = kwargs.get("prefixes", ("imgIF", "imgPoDF"))
+        prefixes = kwargs.get("prefixes", ("IFimg", "DFimg"))
         use_log = kwargs.get("use_log_preprocess", True)
-        fixed3 = kwargs.get("use_fixed_3channel", False)
         tr, va, te = split_zernike_dataset(data_dir)
-        cls = ZernikeDatasetFixed3Channel if fixed3 else ZernikeDataset
         def mk(idx):
-            if fixed3:
-                return cls(data_dir, idx, input_types=prefixes,
-                           num_modes=num_modes, use_log_preprocess=use_log)
-            return cls(data_dir, idx, prefixes=prefixes,
-                       num_modes=num_modes, use_log_preprocess=use_log)
+            return ZernikeDataset(data_dir, idx, prefixes=prefixes,
+                                  num_modes=num_modes, use_log_preprocess=use_log)
         sets = [mk(tr), mk(va), mk(te)]
         meta = dict(num_modes=num_modes, prefixes=prefixes, simulated=False)
     else:
@@ -100,7 +95,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
 
 __all__ = [
     "HartmannDataset", "HartmannSimDataset", "load_slope_labels",
-    "ZernikeDataset", "ZernikeDatasetFixed3Channel", "Log1pTransform",
+    "ZernikeDataset", "Log1pTransform",
     "load_zernike_coeffs", "split_zernike_dataset", "split_hartmann_dataset",
     "TurbulencePhaseScreen", "make_simulated_dataset", "compute_slope_labels",
     "build_dataloaders",

@@ -9,7 +9,7 @@
 | `zernike` | PSF 对 `[B,C,H,W]` | 35 阶 Zernike 系数 `[B,35]` | `ZernikeUNet` / `ZernikeNet`(ResNet34+CBAM) |
 | `hartmann` | PSF 对 `[B,2,256,256]` | 148 子孔径斜率 `[B,296]` | `HartmannFFNet` |
 
-- **Zernike 任务**：从在焦（`imgIF`）+ 正离焦（`imgPoDF`）两张 PSF 直接回归 Zernike 系数。
+- **Zernike 任务**：从在焦（`IFimg`）+ 离焦（`DFimg`）两张 PSF 直接回归 Zernike 系数。
 - **哈特曼任务**：从同一对 PSF 直接回归 Shack-Hartmann 波前传感器的 148 个子孔径斜率，
   一次前向完成，不经过 Zernike、无迭代、无后处理，面向亚毫秒级 TensorRT 部署。
 
@@ -28,7 +28,7 @@ AIAO/
 │   └── losses.py               5 个 Zernike 损失 + SlopeLoss
 ├── datasets/                   数据
 │   ├── __init__.py             build_dataloaders 工厂
-│   ├── zernike.py              ZernikeDataset / ZernikeDatasetFixed3Channel
+│   ├── zernike.py              ZernikeDataset
 │   ├── hartmann.py             HartmannDataset（实测）/ HartmannSimDataset
 │   └── simulate.py             湍流相位屏 → PSF → 斜率标签仿真
 ├── metrics/                    评估
@@ -139,8 +139,8 @@ PSF 对 [B,2,256,256]
 
 ```
 <data_dir>/
-    imgIF{idx}.jpg      在焦 PSF
-    imgPoDF{idx}.jpg    正离焦 PSF
+    IFimg{idx}.jpg      在焦 PSF
+    DFimg{idx}.jpg      离焦 PSF
     Zernike{idx}.csv    35 个 Zernike 系数（ANSI/OSA 排序），每行一个
 ```
 
@@ -150,8 +150,8 @@ PSF 对 [B,2,256,256]
 
 ```
 <data_dir>/
-    imgIF{idx}.jpg      在焦 PSF
-    imgPoDF{idx}.jpg    离焦 PSF
+    IFimg{idx}.jpg      在焦 PSF
+    DFimg{idx}.jpg      离焦 PSF
     Slope{idx}.csv      斜率标签，三种布局自动识别：
                         148 行 × 2 列 / 2 行 × 148 列 / 296 个值展平
 ```
