@@ -29,10 +29,9 @@ class ZernikeNet(nn.Module):
         else:
             print(f"    Weight file not found at {weight_path}. Random init.")
 
-        if in_channels != 3:
-            resnet.conv1 = nn.Conv2d(in_channels, 64, 7, stride=2, padding=3, bias=False)
-            nn.init.kaiming_normal_(resnet.conv1.weight, mode="fan_out", nonlinearity="relu")
-            print(f"    Adjusted conv1 for {in_channels} input channels.")
+        resnet.conv1 = nn.Conv2d(in_channels, 64, 7, stride=2, padding=3, bias=False)
+        nn.init.kaiming_normal_(resnet.conv1.weight, mode="fan_out", nonlinearity="relu")
+        print(f"    Adjusted conv1 for {in_channels} input channels.")
 
         self.features = nn.Sequential(
             resnet.conv1, resnet.bn1, resnet.relu, resnet.maxpool,
