@@ -152,8 +152,8 @@ PSF 对 [B,2,256,256]
 <data_dir>/
     IFimg{idx}.jpg      在焦 PSF
     DFimg{idx}.jpg      离焦 PSF
-    Slope{idx}.csv      斜率标签，三种布局自动识别：
-                        148 行 × 2 列 / 2 行 × 148 列 / 296 个值展平
+    HSSlop{idx}.txt     斜率标签，每行一个数，共 148×2 行，
+                        顺序 [x0, y0, x1, y1, ...]
 ```
 
 标签顺序必须与 `build_circular_subap_coords(148)` 一致。

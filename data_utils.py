@@ -14,7 +14,7 @@ from datasets import (HartmannDataset, HartmannSimDataset, Log1pTransform,
 def split_dataset(data_dir, test_size=0.1, val_size=0.1):
     import glob
     import os
-    if glob.glob(os.path.join(data_dir, "Slope*.csv")):
+    if glob.glob(os.path.join(data_dir, "HSSlop*.txt")):
         return split_hartmann_dataset(data_dir, test_size, val_size)
     return split_zernike_dataset(data_dir, test_size, val_size)
 

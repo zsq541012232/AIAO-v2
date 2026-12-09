@@ -5,10 +5,8 @@
     <data_dir>/
         IFimg{idx}.jpg        在焦 PSF
         DFimg{idx}.jpg        离焦 PSF
-        Slope{idx}.csv        斜率标签，支持三种布局（自动识别）：
-                              - 148 行 × 2 列
-                              - 2 行 × 148 列
-                              - 296 个值单行 / 单列（展平，顺序 [x0,y0,x1,y1,...]）
+        HSSlop{idx}.txt       斜率标签，每行一个数，共 148×2 行，
+                              顺序 [x0, y0, x1, y1, ...]
 
 标签顺序必须与 models.hartmann_geometry.build_circular_subap_coords(148) 一致，
 否则预测与标签无法对齐。
@@ -22,7 +20,6 @@ import glob
 import os
 
 import numpy as np
-import pandas as pd
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
@@ -50,22 +47,19 @@ def _read_gray_float(path, img_scale=255.0):
 
 
 def load_slope_labels(filepath, num_subap=148):
-    """读取斜率标签，返回展平的 [num_subap*2]，顺序 [x0,y0,x1,y1,...]。"""
-    arr = pd.read_csv(filepath, header=None).values.astype(np.float32)
-    arr = arr[~np.isnan(arr)]
+    """读取 txt 标签：每行一个斜率值，返回 [num_subap*2]，顺序 [x0,y0,x1,y1,...]。"""
+    with open(filepath, "r", encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+    arr = np.asarray([float(ln) for ln in lines], dtype=np.float32)
     n = num_subap * 2
     if arr.size != n:
         raise ValueError(f"{filepath}: 期望 {n} 个斜率值，实际 {arr.size}")
-    if arr.shape == (num_subap, 2):
-        return arr.reshape(-1)
-    if arr.shape == (2, num_subap):
-        return arr.T.reshape(-1)
-    return arr.reshape(-1)
+    return arr
 
 
 def get_indices_from_dir(data_dir):
-    files = glob.glob(os.path.join(data_dir, "Slope*.csv"))
-    return [int(os.path.basename(f).replace("Slope", "").replace(".csv", ""))
+    files = glob.glob(os.path.join(data_dir, "HSSlop*.txt"))
+    return [int(os.path.basename(f).replace("HSSlop", "").replace(".txt", ""))
             for f in files]
 
 
@@ -74,7 +68,7 @@ def split_dataset(data_dir, test_size=0.1, val_size=0.1):
     indices = get_indices_from_dir(data_dir)
     print(f">>> 找到 {len(indices)} 个斜率标签样本")
     if not indices:
-        raise FileNotFoundError(f"{data_dir} 下没有 Slope*.csv")
+        raise FileNotFoundError(f"{data_dir} 下没有 HSSlop*.txt")
     train_idx, temp_idx = train_test_split(
         indices, test_size=(test_size + val_size), random_state=42)
     val_idx, test_idx = train_test_split(temp_idx, test_size=0.5, random_state=42)
@@ -122,7 +116,7 @@ class HartmannDataset(Dataset):
         img_tensor = torch.from_numpy(np.stack(chans, axis=0))     # [C, H, W]
 
         slopes = load_slope_labels(
-            os.path.join(self.data_dir, f"Slope{file_idx}.csv"), self.num_subap)
+            os.path.join(self.data_dir, f"HSSlop{file_idx}.txt"), self.num_subap)
         return img_tensor, torch.from_numpy(slopes)                 # [296]
 
 
