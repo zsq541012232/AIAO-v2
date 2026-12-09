@@ -4,8 +4,6 @@
 推荐用法：
     from models import build_model
     net = build_model("hartmann", base_ch=24)
-
-向后兼容：`from models import ZernikeUNet` 等旧写法仍可用。
 """
 from .blocks import CBAM, ConvBNAct, DoubleConv, Down, DownRes, ResBlock, Up
 from .hartmann import HartmannFFNet
