@@ -27,20 +27,13 @@ from tqdm import tqdm
 from datasets import build_dataloaders
 from metrics import (ZernikeSlopeBasis, mode_breakdown, sign_error_ratio,
                      slope_metrics, wavefront_rms)
-from models import (ConsistentUnderCorrectLoss, HartmannFFNet, SignMarginLoss,
-                    SignMarginShrinkLoss, SignWeightedMSELoss, SlopeLoss,
-                    ZernikeNet, ZernikeUNet, build_model)
+from models import (HartmannFFNet, SlopeLoss, ZernikeNet, ZernikeUNet,
+                    build_model)
 
 torch.backends.cudnn.benchmark = True
 
 LOSSES = {
     "mse": lambda: nn.MSELoss(),
-    "sign_weighted": lambda: SignWeightedMSELoss(penalty_weight=2.0),
-    "sign_margin": lambda: SignMarginLoss(mse_weight=1.0, margin=0.0, sign_penalty=8.0),
-    "sign_margin_shrink": lambda: SignMarginShrinkLoss(
-        mse_weight=1.0, margin=0.0, sign_penalty=8.0, shrink_weight=3.0),
-    "under_correct": lambda: ConsistentUnderCorrectLoss(
-        mse_weight=1.0, margin=0.0, sign_penalty=8.0, over_weight=3.5),
     "slope": lambda: SlopeLoss(num_subap=148, cos_w=0.05),
 }
 

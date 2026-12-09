@@ -10,10 +10,8 @@
 """
 import warnings
 
-from models import (CBAM, ConsistentUnderCorrectLoss, DoubleConv, Down,
-                    HartmannFFNet, SignMarginLoss, SignMarginShrinkLoss,
-                    SignWeightedMSELoss, SlopeLoss, ZernikeNet, ZernikeUNet,
-                    build_model, list_models)
+from models import (CBAM, DoubleConv, Down, HartmannFFNet, SlopeLoss,
+                    ZernikeNet, ZernikeUNet, build_model, list_models)
 
 _REMOVED = {
     "ZernikeViT", "ZernikeEffNet", "ZernikeSiameseViTAttnResRoPE",
@@ -31,6 +29,5 @@ def __getattr__(name):
 
 
 __all__ = ["CBAM", "DoubleConv", "Down", "ZernikeNet", "ZernikeUNet",
-           "HartmannFFNet", "SignMarginLoss", "SignMarginShrinkLoss",
-           "SignWeightedMSELoss", "ConsistentUnderCorrectLoss", "SlopeLoss",
+           "HartmannFFNet", "SlopeLoss",
            "build_model", "list_models"]

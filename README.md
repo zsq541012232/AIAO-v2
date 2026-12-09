@@ -25,7 +25,7 @@ AIAO/
 │   ├── zernike.py              ZernikeNet(ResNet34+CBAM) / ZernikeUNet
 │   ├── hartmann.py             HartmannFFNet（PSF → 148×2 斜率）
 │   ├── hartmann_geometry.py    148 点井字网格裁圆几何
-│   └── losses.py               5 个 Zernike 损失 + SlopeLoss
+│   └── losses.py               SlopeLoss（Zernike 任务用 nn.MSELoss）
 ├── datasets/                   数据
 │   ├── __init__.py             build_dataloaders 工厂
 │   ├── zernike.py              ZernikeDataset

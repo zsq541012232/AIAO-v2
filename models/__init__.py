@@ -10,8 +10,7 @@
 from .blocks import CBAM, ConvBNAct, DoubleConv, Down, DownRes, ResBlock, Up
 from .hartmann import HartmannFFNet
 from .hartmann_geometry import build_circular_subap_coords, grid_spacing_from_coords
-from .losses import (ConsistentUnderCorrectLoss, SignMarginLoss,
-                     SignMarginShrinkLoss, SignWeightedMSELoss, SlopeLoss)
+from .losses import SlopeLoss
 from .zernike import ZernikeNet, ZernikeUNet
 
 #: 任务名 → (模型类, 构造函数关键字)
@@ -42,7 +41,6 @@ __all__ = [
     "CBAM", "ConvBNAct", "DoubleConv", "Down", "DownRes", "ResBlock", "Up",
     "HartmannFFNet", "ZernikeNet", "ZernikeUNet",
     "build_circular_subap_coords", "grid_spacing_from_coords",
-    "ConsistentUnderCorrectLoss", "SignMarginLoss", "SignMarginShrinkLoss",
-    "SignWeightedMSELoss", "SlopeLoss",
+    "SlopeLoss",
     "build_model", "list_models",
 ]
