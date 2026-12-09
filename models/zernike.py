@@ -4,9 +4,6 @@
 保留两条路线：
   - ZernikeNet   : ResNet34 + CBAM
   - ZernikeUNet  : U-Net 编码器 + 多尺度全局池化融合 + CBAM
-
-已删除（历史遗留、仓库中无实现或不再维护）：
-  ZernikeViT / ZernikeEffNet / ZernikeSiamese* / ZernikeMamba* / ZernikeDualCrossNet
 """
 import os
 
