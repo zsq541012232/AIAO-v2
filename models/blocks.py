@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
 """通用网络基础模块：注意力、卷积块、下采样 / 上采样。
-
-从原 model.py 抽出，供 zernike.py / hartmann.py 共用。
 """
 import torch
 import torch.nn as nn
