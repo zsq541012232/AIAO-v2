@@ -5,7 +5,7 @@
     <data_dir>/
         IFimg{idx}.jpg        在焦 PSF
         DFimg{idx}.jpg        离焦 PSF
-        ZerCof{idx}.txt       35 个系数，逗号或空白分隔
+        ZerCof{idx}.txt       35 个系数，每行一个
 """
 import glob
 import os
@@ -49,16 +49,10 @@ def split_dataset(data_dir, test_size=0.1, val_size=0.1):
 
 
 def load_zernike_coeffs(filepath, num_modes=35):
-    """读取 txt 标签：逗号 / 空白分隔，跳过非数值（如表头）。"""
+    """读取 txt 标签：每行一个系数。"""
     with open(filepath, "r", encoding="utf-8") as f:
-        tokens = f.read().replace(",", " ").split()
-    coeffs = []
-    for t in tokens:
-        try:
-            coeffs.append(float(t))
-        except ValueError:
-            continue
-    return np.asarray(coeffs[:num_modes], dtype=np.float32)
+        lines = [ln.strip() for ln in f if ln.strip()]
+    return np.asarray([float(ln) for ln in lines][:num_modes], dtype=np.float32)
 
 
 def _build_transform(use_log_preprocess):
