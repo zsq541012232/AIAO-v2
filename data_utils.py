@@ -5,7 +5,6 @@ from datasets import (HartmannDataset, HartmannSimDataset, Log1pTransform,
                       load_slope_labels, load_zernike_coeffs,
                       split_hartmann_dataset, split_zernike_dataset)
 
-#: 旧代码按任务不同调用 split_dataset，这里按数据目录内容自动判断
 def split_dataset(data_dir, test_size=0.1, val_size=0.1):
     import glob
     import os
