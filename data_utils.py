@@ -1,9 +1,4 @@
 # -*- coding: utf-8 -*-
-"""向后兼容转发层 —— 原 data_utils.py。
-
-新代码请用 `from datasets import ...`。本文件保留是为了让旧脚本
-（generative_model.py / train_adapter.py 等）的 `from data_utils import ...` 继续可用。
-"""
 from datasets import (HartmannDataset, HartmannSimDataset, Log1pTransform,
                       ZernikeDataset,
                       get_zernike_indices as get_indices_from_dir,
