@@ -2,7 +2,7 @@
 """向后兼容转发层 —— 原 model.py。
 
 新代码请用 `from models import ...`。本文件保留是为了让旧脚本
-（train_adapter.py / train_learn_merge.py / train_continual.py / ao_control.py）
+（train_adapter.py / train_learn_merge.py / train_continual.py）
 的 `from model import ZernikeUNet, ...` 继续可用。
 
 已删除的模型（仓库中无实现或不再维护）：

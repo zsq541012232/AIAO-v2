@@ -45,8 +45,7 @@ AIAO/
 ├── test.py                     统一测试入口（--task）
 ├── export_onnx.py              PyTorch → ONNX
 ├── model.py                    向后兼容转发层（旧脚本 import 用）
-├── data_utils.py               向后兼容转发层
-└── ao_control_patch.py         ao_control.py 的模型加载修正
+└── data_utils.py               向后兼容转发层
 ```
 
 **已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
