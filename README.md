@@ -43,16 +43,13 @@ AIAO/
 │   └── README.md               部署说明
 ├── train.py                    统一训练入口（--task）
 ├── test.py                     统一测试入口（--task）
-├── export_onnx.py              PyTorch → ONNX
-├── model.py                    向后兼容转发层（旧脚本 import 用）
-└── data_utils.py               向后兼容转发层
+└── export_onnx.py              PyTorch → ONNX
 ```
 
 **已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
 `ZernikeDualCrossNet`（仓库中无实现或不再维护）。
-`model.py` 保留同名导入并在访问时抛出带指引的 `ImportError`，
-因此 `train_adapter.py` / `train_learn_merge.py` / `train_continual.py` / `generative_model.py`
-**无需修改即可继续运行**。
+模型与数据统一从 `models` / `datasets` 包导入，
+旧的顶层转发层 `model.py` / `data_utils.py` 已移除。
 
 ---
 
