@@ -1,16 +1,5 @@
-# -*- coding: utf-8 -*-
-"""ao_control.py 的模型加载补丁。
-
-原文件从 `model` 导入已删除的 ZernikeEffNet / ZernikeSiameseResNetCBAM，
-这里给出修正后的 WavefrontSensorNN，直接替换原文件中的同名类即可。
-
-改动要点：
-  1. 模型映射改为 build_model 注册表，删除已不存在的模型
-  2. 新增 hartmann 任务：输出 [1, 296] 展平斜率
-  3. 预处理与训练 / 部署统一：
-       hartmann：只做 x = raw / img_scale（默认 255），不做 log1p
-       zernike ：/255 + log1p（与训练时一致）
-
+# -*- coding: utf-8 -*
+"""
 用法：在 ao_control.py 中
     from ao_control_patch import WavefrontSensorNN
 替换原来的 class WavefrontSensorNN 定义。
