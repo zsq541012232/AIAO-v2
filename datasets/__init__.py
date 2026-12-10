@@ -4,8 +4,6 @@
 推荐用法：
     from datasets import build_dataloaders
     train_loader, val_loader, test_loader, meta = build_dataloaders(task="hartmann", ...)
-
-向后兼容：`from datasets import ZernikeDataset, split_dataset` 等旧写法仍可用。
 """
 from .hartmann import (HartmannDataset, HartmannSimDataset, get_indices_from_dir,
                        load_slope_labels, split_dataset as split_hartmann_dataset)
