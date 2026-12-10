@@ -8,7 +8,7 @@
     python train.py --task hartmann --data real --data_dir ../dataset/hartmann
 
     # Zernike（原有任务）
-    python train.py --task zernike --data_dir ../dataset/def-onf-if/imgData-rr-z48
+    python train.py --task zernike --data_dir ../dataset/zernike
 
 输出：weights/<task>_<model>_best.pth、logs/<task>_history.csv、
       results/<task>_curves.png
