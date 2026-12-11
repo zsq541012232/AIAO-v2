@@ -104,7 +104,18 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
            input_dims.d[0], input_dims.d[1], input_dims.d[2], input_dims.d[3],
            output_dims.d[0], output_dims.d[1]);
 
-    // 4. NCHW
+    // 4. 校验与 C 接口的约定：单样本、2 通道（在焦 + 离焦）输入，单样本输出，固定 shape。
+    //    preprocess 只填 2 个通道平面、infer 只取 1 个样本，形状不符必须拒绝：
+    //    C=1 会写越界，batch>1 会静默算错。
+    if (input_dims.d[0] != 1 || input_dims.d[1] != 2 ||
+        input_dims.d[2] <= 0 || input_dims.d[3] <= 0 ||
+        output_dims.d[0] != 1 || output_dims.d[1] <= 0) {
+        printf("[TensorRT] engine 形状与接口约定不符："
+               "需 input=[1,2,H,W]、output=[1,L]（固定 shape）\n");
+        return false;
+    }
+
+    // 5. NCHW
     input_channels_ = input_dims.d[1];
     input_h_ = input_dims.d[2];
     input_w_ = input_dims.d[3];
@@ -112,7 +123,7 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     output_size_ = static_cast<int>(volume(output_dims));
     input_host_.resize(input_size_);
 
-    // 5. 分配显存与流
+    // 6. 分配显存与流
     if (cudaMalloc(&d_input_, input_size_ * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_output_, output_size_ * sizeof(float)) != cudaSuccess) {
         printf("[TensorRT] cudaMalloc failed\n");
