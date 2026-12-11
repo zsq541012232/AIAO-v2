@@ -63,36 +63,16 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     if (!context_) return false;
 
     // 3. 定位 input / output 两个 binding
-#if NV_TENSORRT_MAJOR >= 10
-    const int nb = engine_->getNbIOTensors();
-    bool got_in = false, got_out = false;
-    for (int i = 0; i < nb; ++i) {
-        const char* name = engine_->getIOTensorName(i);
-        if (!name) continue;
-        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT) {
-            if (!got_in) { input_name_ = name; got_in = true; }
-        } else if (!got_out) {
-            output_name_ = name; got_out = true;
-        }
-    }
-    if (!got_in || !got_out) {
-        printf("[TensorRT] binding not found! engine 需含 input / output 两个张量\n");
-        return false;
-    }
-    const nvinfer1::Dims input_dims = engine_->getTensorShape(input_name_.c_str());
-    const nvinfer1::Dims output_dims = engine_->getTensorShape(output_name_.c_str());
-#else
-    input_idx_ = engine_->getBindingIndex("input");
+input_idx_ = engine_->getBindingIndex("input");
     output_idx_ = engine_->getBindingIndex("output");
     if (input_idx_ < 0 || output_idx_ < 0) {
-        printf("[TensorRT] binding name not found! engine 需含 input / output 两个张量\n");
+        printf("[TensorRT] binding name not found! engine 需含 input / output 两个张量\\n");
         return false;
     }
     input_name_ = "input";
     output_name_ = "output";
     const nvinfer1::Dims input_dims = engine_->getBindingDimensions(input_idx_);
     const nvinfer1::Dims output_dims = engine_->getBindingDimensions(output_idx_);
-#endif
 
     if (input_dims.nbDims != 4 || output_dims.nbDims != 2) {
         printf("[TensorRT] 维度不符：期望 input 4D / output 2D，实际 %dD / %dD\n",
@@ -133,13 +113,7 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
         return false;
     }
 
-#if NV_TENSORRT_MAJOR >= 10
-    if (!context_->setTensorAddress(input_name_.c_str(), d_input_) ||
-        !context_->setTensorAddress(output_name_.c_str(), d_output_)) {
-        printf("[TensorRT] setTensorAddress failed\n");
-        return false;
-    }
-#endif
+
     return true;
 }
 
@@ -176,14 +150,10 @@ bool TensorRTInfer::infer(const unsigned char* img_if,
         return false;
 
     // 3. 推理
-#if NV_TENSORRT_MAJOR >= 10
-    if (!context_->enqueueV3(stream_)) return false;
-#else
-    void* bindings[2] = {nullptr, nullptr};
+void* bindings[2] = {nullptr, nullptr};
     bindings[input_idx_] = d_input_;
     bindings[output_idx_] = d_output_;
     if (!context_->enqueueV2(bindings, stream_, nullptr)) return false;
-#endif
 
     // 4. GPU -> CPU
     slopes.resize(output_size_);
