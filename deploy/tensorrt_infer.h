@@ -2,8 +2,8 @@
 // ---------------------------------------------------------------------------
 // TensorRT 推理封装（哈特曼斜率网络）
 //
-// 兼容 TensorRT 8.x（getBindingIndex / enqueueV2）与
-// TensorRT 10.x（getIOTensorName / enqueueV3），由 NV_TENSORRT_MAJOR 自动切换。
+// 固定使用 TensorRT 8.6.1 API（getBindingIndex / enqueueV2）。
+// 本项目不提供 TensorRT 10.x 兼容分支。
 //
 // engine 约定（由 deploy/build_engine.py 生成）：
 //   binding "input"  : [1, 2, 256, 256] float32
@@ -64,9 +64,7 @@ private:
 
     std::string input_name_ = "input";
     std::string output_name_ = "output";
-#if NV_TENSORRT_MAJOR < 10
-    int input_idx_ = -1, output_idx_ = -1;   // TRT 8.x：缓存 binding 索引
-#endif
+int input_idx_ = -1, output_idx_ = -1;   // TensorRT 8.6.1 binding 索引
 
     int input_size_ = 0;      // 输入元素总数 = C*H*W
     int output_size_ = 0;     // 输出长度（哈特曼 296）
