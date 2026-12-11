@@ -156,10 +156,6 @@ void TensorRTInfer::preprocess(const unsigned char* img_if,
             v_if /= NORMALIZE_DIVISOR;
             v_podf /= NORMALIZE_DIVISOR;
         }
-        if (USE_LOG_PREPROCESS) {
-            v_if = std::log1p(v_if);
-            v_podf = std::log1p(v_podf);
-        }
         ch0[i] = v_if;
         ch1[i] = v_podf;
     }
