@@ -15,7 +15,6 @@
 // 接口输入固定为 8-bit（unsigned char），所以这里固定 255。
 // ===========================================================================
 const float NORMALIZE_DIVISOR = 255.0f;   // 0 表示不缩放
-const bool USE_LOG_PREPROCESS = false;    // 哈特曼网络不做 log1p（Zernike 任务才做）
 // ===========================================================================
 
 TensorRTInfer::TensorRTInfer() {}
