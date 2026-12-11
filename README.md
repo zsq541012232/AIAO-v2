@@ -35,11 +35,11 @@ AIAO/
 │   └── wavefront.py            ZernikeSlopeBasis / wavefront_rms / mode_breakdown
 ├── deploy/                     TensorRT 部署（C++ / DLL）
 │   ├── model_api.h             纯 C 接口
-│   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（兼容 TRT 8.x / 10.x）
+│   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（固定 TensorRT 8.6.1 API）
 │   ├── model_dll.cpp           DLL / SO 导出实现
 │   ├── api_tst.cpp             示例 + 延迟统计
-│   ├── build_engine.py         ONNX → engine（sm_89 / FP16 / 数值校验）
-│   ├── CMakeLists.txt          构建脚本（RTX 4000 Ada）
+│   ├── build_engine.py         ONNX → engine（sm_75 / FP16 / 数值校验）
+│   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
 ├── train.py                    统一训练入口（--task）
 ├── test.py                     统一测试入口（--task）
@@ -62,7 +62,7 @@ pip install numpy pandas matplotlib pillow tqdm scikit-learn
 pip install onnx onnxruntime            # ONNX 导出与校验
 ```
 
-部署端另需：CUDA ≥ 11.8、TensorRT ≥ 8.6.1、CMake ≥ 3.20（RTX 4000 Ada）。
+部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（RTX 4000 Ada）。
 构建 engine **不需要** `tensorrt` / `cuda-python` 这两个 Python 包，
 `deploy/build_engine.py` 只调用 TensorRT 自带的 `trtexec` 可执行文件。
 
@@ -190,7 +190,7 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用）：
 | output | `[1, 296]` float32，展平顺序 `[x0,y0,x1,y1,...]` |
 | batch | 固定 1 |
 | 预处理 | `x = raw / 255`，仅此一步 |
-| 目标显卡 | RTX 4000 Ada（sm_89），CUDA ≥ 11.8、TensorRT ≥ 8.6.1 |
+| 目标显卡 | RTX 4000 Ada（sm_89），CUDA ≥ 11.8、TensorRT 8.6.1 |
 
 导出图已验证：binding 名正确、**无 `If` / `Shape` 等动态算子**、
 无 `Log`/`Sqrt`/`Div` 等预处理算子，仅 15 种算子。
