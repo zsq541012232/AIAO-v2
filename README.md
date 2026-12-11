@@ -62,7 +62,7 @@ pip install numpy pandas matplotlib pillow tqdm scikit-learn
 pip install onnx onnxruntime            # ONNX 导出与校验
 ```
 
-部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（RTX 4000 Ada）。
+部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（Quadro RTX 4000 Turing，SM 75）。
 构建 engine **不需要** `tensorrt` / `cuda-python` 这两个 Python 包，
 `deploy/build_engine.py` 只调用 TensorRT 自带的 `trtexec` 可执行文件。
 
@@ -87,7 +87,7 @@ python test.py --task hartmann --data sim --weights weights/hartmann_hartmann_be
 python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
     --out weights/hartmann.onnx --verify
 
-# ONNX → TensorRT engine（sm_89 + FP16）
+# ONNX → TensorRT engine（sm_75 + FP16）
 python deploy/build_engine.py --onnx weights/hartmann.onnx \
     --out weights/hartmann.engine --fp16 --verify
 
@@ -177,7 +177,7 @@ PSF 对 [B,2,256,256]
 ```
 train.py               → weights/hartmann_hartmann_best.pth
 export_onnx.py         → weights/hartmann.onnx
-deploy/build_engine.py → weights/hartmann.engine   （sm_89 + FP16）
+deploy/build_engine.py → weights/hartmann.engine   （sm_75 + FP16）
 deploy/*.cpp           → model_infer.dll / libmodel_infer.so
 ```
 
@@ -190,7 +190,7 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用）：
 | output | `[1, 296]` float32，展平顺序 `[x0,y0,x1,y1,...]` |
 | batch | 固定 1 |
 | 预处理 | `x = raw / 255`，仅此一步 |
-| 目标显卡 | RTX 4000 Ada（sm_89），CUDA ≥ 11.8、TensorRT 8.6.1 |
+| 目标显卡 | Quadro RTX 4000 Turing（sm_75），CUDA 11.8、TensorRT 8.6.1 |
 
 导出图已验证：binding 名正确、**无 `If` / `Shape` 等动态算子**、
 无 `Log`/`Sqrt`/`Div` 等预处理算子，仅 15 种算子。
