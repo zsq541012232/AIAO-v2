@@ -60,10 +60,11 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 pip install numpy pandas matplotlib pillow tqdm scikit-learn
 # 导出与部署
 pip install onnx onnxruntime            # ONNX 导出与校验
-pip install tensorrt cuda-python        # 构建 engine（cuda-python 仅校验用）
 ```
 
 部署端另需：CUDA ≥ 11.8、TensorRT ≥ 8.6.1、CMake ≥ 3.20（RTX 4000 Ada）。
+构建 engine **不需要** `tensorrt` / `cuda-python` 这两个 Python 包，
+`deploy/build_engine.py` 只调用 TensorRT 自带的 `trtexec` 可执行文件。
 
 ---
 

@@ -27,14 +27,17 @@ python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
 目标显卡 **NVIDIA RTX 4000 Ada（sm_89）**：需要 CUDA ≥ 11.8、TensorRT ≥ 8.6.1。
 
 ```bash
-pip install tensorrt onnx onnxruntime cuda-python
-
 python deploy/build_engine.py --onnx weights/hartmann.onnx \
     --out weights/hartmann.engine --fp16 --verify
 ```
 
-脚本会打印 GPU 的 compute capability 并与 8.9 校验，固定输入 shape 为
-`1x2x256x256`，设置 workspace 上限，最后用 onnxruntime 与 engine 各跑一次比较误差。
+脚本**不依赖** `tensorrt` / `cuda-python` 这两个 Python 包（离线环境常装不上），
+只调用 TensorRT 自带的 `trtexec`：打印 GPU 的 compute capability 并与 8.9 校验，
+固定输入 shape 为 `1x2x256x256`，设置 workspace 上限；
+加 `--verify` 时再用 `trtexec --loadInputs` 跑一次 engine，与 onnxruntime 比较误差
+（`--verify` 只需要 `numpy` + `onnxruntime`）。
+
+`trtexec` 查找顺序：`--trtexec` 参数 → 环境变量 `TRTEXEC` → `PATH` → `TENSORRT_ROOT/bin`。
 
 等价的 `trtexec` 命令（脚本运行后也会打印）：
 
