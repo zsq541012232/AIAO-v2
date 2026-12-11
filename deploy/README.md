@@ -8,7 +8,7 @@
 ```
 train.py            → weights/hartmann_hartmann_best.pth
 export_onnx.py      → weights/hartmann.onnx      （binding: input / output）
-deploy/build_engine.py → weights/hartmann.engine （sm_89 + FP16）
+deploy/build_engine.py → weights/hartmann.engine （sm_75 + FP16）
 deploy/*.cpp        → model_infer.dll / libmodel_infer.so + api_tst
 ```
 
@@ -24,7 +24,7 @@ python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
 
 ## 2. ONNX → engine
 
-目标显卡 **NVIDIA RTX 4000 Ada（sm_89）**：需要 CUDA ≥ 11.8、TensorRT ≥ 8.6.1。
+目标环境 **NVIDIA Quadro RTX 4000（Turing，sm_75）**：CUDA 11.8、TensorRT **8.6.1**。本项目固定使用 TensorRT 8.6.1，不兼容 TensorRT 10.x API。
 
 ```bash
 python deploy/build_engine.py --onnx weights/hartmann.onnx \
@@ -32,7 +32,7 @@ python deploy/build_engine.py --onnx weights/hartmann.onnx \
 ```
 
 脚本**不依赖** `tensorrt` / `cuda-python` 这两个 Python 包（离线环境常装不上），
-只调用 TensorRT 自带的 `trtexec`：打印 GPU 的 compute capability 并与 8.9 校验，
+只调用 TensorRT 自带的 `trtexec`：打印 GPU 的 compute capability 并提示是否符合 7.5，
 固定输入 shape 为 `1x2x256x256`，设置 workspace 上限；
 加 `--verify` 时再用 `trtexec --loadInputs` 跑一次 engine，与 onnxruntime 比较误差
 （`--verify` 只需要 `numpy` + `onnxruntime`）。
@@ -43,7 +43,7 @@ python deploy/build_engine.py --onnx weights/hartmann.onnx \
 
 ```bash
 trtexec --onnx=weights/hartmann.onnx --saveEngine=weights/hartmann.engine \
-        --fp16 --memPoolSize=workspace:1024M --shapes=input:1x2x256x256
+        --fp16 --memPoolSize=workspace:1024 --shapes=input:1x2x256x256
 ```
 
 > engine 与显卡架构、TensorRT 版本绑定，**必须在目标机上构建**。
@@ -59,8 +59,7 @@ cmake --build build --config Release
 ```
 
 - `TENSORRT_ROOT` / `CUDA_ROOT` 也可用环境变量指定；不指定时按常见安装位置探测。
-- `CMAKE_CUDA_ARCHITECTURES` 默认 `89`（RTX 4000 Ada）。
-  换显卡时改：Turing `75`、Ampere `86`、Hopper `90`。
+- 目标 GPU 为 Quadro RTX 4000 Turing（SM 75）。本工程没有 `.cu` 文件，CMake 仅编译 C/C++ 并链接 CUDA Runtime，因此不需要设置 `CMAKE_CUDA_ARCHITECTURES`。
 - Linux 下产物为 `libmodel_infer.so`，接口一致。
 
 ## 4. 运行示例
@@ -107,8 +106,8 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 | 输出长度 | 35（Zernike 系数） | **296**（148×2 斜率），由 engine 读出，代码不写死 |
 | 预处理 | `/255` + `log1p` | **只 `/255`**，`log1p` 关闭（网络训练时不做压缩） |
 | 预处理常量 | `NORMALIZE` / `USE_LOG_PREPROCESS` 两个 bool | `NORMALIZE_DIVISOR`（float，8-bit 输入固定 255）+ `USE_LOG_PREPROCESS` |
-| 显卡架构 | `CMAKE_CUDA_ARCHITECTURES 75` | **89**（RTX 4000 Ada） |
-| TensorRT | 仅 8.x API | 8.x / 10.x 自动切换 |
+| 显卡架构 | **75**（Quadro RTX 4000 Turing） | **75**（Quadro RTX 4000 Turing） |
+| TensorRT | TensorRT 8.6.1 API（`getBindingIndex` / `enqueueV2`） | 固定 TensorRT 8.6.1，不支持 10.x API |
 | 依赖路径 | 写死 `D:/AIforAO/...` | `-D` / 环境变量 / 自动探测 |
 | OpenCV | include 路径 | 不需要（接口收 `unsigned char` 指针，不读图） |
 | 资源释放 | `runtime` 未释放 | 析构里释放 `runtime`、显存、流 |
@@ -116,7 +115,7 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 
 ## 常见问题
 
-**`deserialize failed`**：engine 与当前显卡 SM 或 TensorRT 版本不匹配，在目标机重新构建。
+**`deserialize failed`**：engine 与当前显卡 SM 75 或 TensorRT 8.6.1 版本不匹配，在目标机重新构建。
 
 **binding name not found**：engine 的张量名不是 `input` / `output`，
 说明 ONNX 不是用 `export_onnx.py` 导出的。
