@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ONNX → TensorRT engine（目标显卡：NVIDIA RTX 4000 Ada，sm_89）。
+"""ONNX → TensorRT engine（目标显卡：Quadro RTX 4000 Turing，sm_75）。
 
 不依赖 tensorrt / cuda-python 这两个 Python 包（离线环境通常装不上），
 全部通过 TensorRT 自带的 trtexec 可执行文件完成：
@@ -10,7 +10,7 @@
 
 脚本仍然负责：
   - 固定输入 shape、FP16、workspace 一次配好，避免每次手抄参数
-  - 打印 SM 架构并对 sm_89 做校验，装错 CUDA / TRT 版本时给出提示
+  - 打印 SM 架构并提示是否符合目标 SM 75，装错 CUDA / TRT 版本时给出提示
   - 找不到 trtexec 时直接报错，并提示 --trtexec / TENSORRT_ROOT / TRTEXEC
 
 用法：
@@ -19,7 +19,7 @@
 
 等价的 trtexec 命令（脚本运行后也会打印）：
     trtexec --onnx=weights/hartmann.onnx --saveEngine=weights/hartmann.engine \
-            --fp16 --memPoolSize=workspace:1024M --shapes=input:1x2x256x256
+            --fp16 --memPoolSize=workspace:1024 --shapes=input:1x2x256x256
 
 依赖：TensorRT 自带的 trtexec；--verify 另需 numpy + onnxruntime
 """
@@ -34,8 +34,8 @@ import time
 
 import numpy as np
 
-# RTX 4000 Ada 的 compute capability
-TARGET_SM = (8, 9)
+# Quadro RTX 4000 Turing 的 compute capability
+TARGET_SM = (7, 5)
 
 FLOAT_TOKEN = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
 LOG_PREFIX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)+")
@@ -45,7 +45,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="ONNX → TensorRT engine（调用 trtexec）")
     p.add_argument("--onnx", type=str, required=True, help="输入 ONNX 路径")
     p.add_argument("--out", type=str, default="weights/hartmann.engine")
-    p.add_argument("--fp16", action="store_true", help="启用 FP16（RTX 4000 Ada 建议开启）")
+    p.add_argument("--fp16", action="store_true", help="启用 FP16（Turing GPU 支持）")
     p.add_argument("--workspace", type=int, default=1024, help="workspace 上限（MB）")
     p.add_argument("--input_shape", type=str, default="1,2,256,256",
                    help="输入 shape，逗号分隔；ONNX 含动态维度时用于固定 shape")
@@ -114,7 +114,7 @@ def check_gpu():
         return
     if sm != TARGET_SM:
         print(f"    提示：当前 SM {sm[0]}.{sm[1]} 与脚本默认目标 "
-              f"{TARGET_SM[0]}.{TARGET_SM[1]}（RTX 4000 Ada）不同，"
+              f"{TARGET_SM[0]}.{TARGET_SM[1]}（Quadro RTX 4000 Turing）不同，"
               f"engine 只能在与构建机相同 SM 的显卡上使用")
 
 
@@ -122,7 +122,7 @@ def build(args, trtexec):
     cmd = [trtexec,
            f"--onnx={args.onnx}",
            f"--saveEngine={args.out}",
-           f"--memPoolSize=workspace:{args.workspace}M",
+           f"--memPoolSize=workspace:{args.workspace}",
            f"--shapes=input:{shape_str(args.input_shape)}"]
     if args.fp16:
         cmd.append("--fp16")
