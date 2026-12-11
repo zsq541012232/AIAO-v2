@@ -69,7 +69,7 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 输出示例：
 
 ```
->>> input : C=2 H=256 W=256 (131072 floats)
+>>> input : C=2 H=256 W=256 (131072 elements, 65536 bytes per image)
 >>> output: 296 floats
 >>> 200 runs  mean=0.412 ms  median=0.398 ms  min=0.371 ms  p99=0.503 ms
 ```
@@ -81,14 +81,14 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 | 函数 | 说明 |
 |---|---|
 | `Model_Init(engine_path)` | 加载 engine，返回句柄；失败返回 `NULL` |
-| `Model_GetInputInfo(handle, &C, &H, &W)` | 查询输入尺寸，返回 float 元素总数 |
+| `Model_GetInputInfo(handle, &C, &H, &W)` | 查询输入尺寸，返回输入元素总数 `C*H*W`（每幅图像 `H*W` 字节） |
 | `Model_GetOutputSize(handle)` | 输出长度（哈特曼为 **296**） |
 | `Model_Infer(handle, img_if, img_podf, out, max_len)` | 单次推理，返回实际写入长度 |
 | `Model_Release(handle)` | 释放资源 |
 
 输入要求：
 
-- `img_if` / `img_podf`：两幅 PSF 的**原始读数**，row-major，各 `H*W` 个 `float`
+- `img_if` / `img_podf`：两幅 PSF 的**原始读数**，row-major，各 `H*W` 个 `unsigned char`（8-bit）
 - 尺寸必须是 engine 的输入尺寸（256×256）；相机输出其他尺寸时调用方先 resize
 - **预处理只有 `x = raw / 255`**，与训练侧 `datasets/hartmann.py` 的 `img_scale` 一致
 
@@ -103,11 +103,11 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 |---|---|---|
 | 输出长度 | 35（Zernike 系数） | **296**（148×2 斜率），由 engine 读出，代码不写死 |
 | 预处理 | `/255` + `log1p` | **只 `/255`**，`log1p` 关闭（网络训练时不做压缩） |
-| 预处理常量 | `NORMALIZE` / `USE_LOG_PREPROCESS` 两个 bool | `NORMALIZE_DIVISOR`（float，可适配 16-bit）+ `USE_LOG_PREPROCESS` |
+| 预处理常量 | `NORMALIZE` / `USE_LOG_PREPROCESS` 两个 bool | `NORMALIZE_DIVISOR`（float，8-bit 输入固定 255）+ `USE_LOG_PREPROCESS` |
 | 显卡架构 | `CMAKE_CUDA_ARCHITECTURES 75` | **89**（RTX 4000 Ada） |
 | TensorRT | 仅 8.x API | 8.x / 10.x 自动切换 |
 | 依赖路径 | 写死 `D:/AIforAO/...` | `-D` / 环境变量 / 自动探测 |
-| OpenCV | include 路径 | 不需要（接口收 float 指针，不读图） |
+| OpenCV | include 路径 | 不需要（接口收 `unsigned char` 指针，不读图） |
 | 资源释放 | `runtime` 未释放 | 析构里释放 `runtime`、显存、流 |
 | `api_tst` | `system("pause")`、随机数 | 命令行参数 + 预热 + mean/median/p99 延迟统计 |
 
@@ -119,4 +119,4 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 说明 ONNX 不是用 `export_onnx.py` 导出的。
 
 **预测值全错或量级离谱**：预处理不一致。确认 `NORMALIZE_DIVISOR`
-等于训练时的 `--img_scale`（8-bit 相机两者都是 255；16-bit 则是 65535）。
+等于训练时的 `--img_scale`（接口输入是 8-bit `unsigned char`，两者都是 255）。

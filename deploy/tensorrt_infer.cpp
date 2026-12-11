@@ -12,7 +12,7 @@
 //
 // 哈特曼网络内部不做任何预处理（见 models/hartmann.py），所以这两处必须相同，
 // 否则训练与部署的输入量级不一致，预测会完全失效。
-// 8-bit 相机读数用 255；16-bit 读数请改成 65535，并同步改训练参数 --img_scale。
+// 接口输入固定为 8-bit（unsigned char），所以这里固定 255。
 // ===========================================================================
 const float NORMALIZE_DIVISOR = 255.0f;   // 0 表示不缩放
 const bool USE_LOG_PREPROCESS = false;    // 哈特曼网络不做 log1p（Zernike 任务才做）
@@ -144,14 +144,15 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     return true;
 }
 
-void TensorRTInfer::preprocess(const float* img_if, const float* img_podf,
+void TensorRTInfer::preprocess(const unsigned char* img_if,
+                               const unsigned char* img_podf,
                                float* input_buffer) {
     const int plane_sz = input_h_ * input_w_;
     float* ch0 = input_buffer;
     float* ch1 = input_buffer + plane_sz;
     for (int i = 0; i < plane_sz; ++i) {
-        float v_if = img_if[i];
-        float v_podf = img_podf[i];
+        float v_if = static_cast<float>(img_if[i]);
+        float v_podf = static_cast<float>(img_podf[i]);
         if (NORMALIZE_DIVISOR > 0.0f) {
             v_if /= NORMALIZE_DIVISOR;
             v_podf /= NORMALIZE_DIVISOR;
@@ -165,7 +166,8 @@ void TensorRTInfer::preprocess(const float* img_if, const float* img_podf,
     }
 }
 
-bool TensorRTInfer::infer(const float* img_if, const float* img_podf,
+bool TensorRTInfer::infer(const unsigned char* img_if,
+                          const unsigned char* img_podf,
                           std::vector<float>& slopes) {
     if (!context_) return false;
 

@@ -5,7 +5,7 @@
 //   Linux   : ./api_tst weights/hartmann.engine 200
 //
 // 只演示接口用法与延迟；真实调用请把 img_if / img_podf 换成相机读数
-// （row-major，长度 height*width 的 float 数组，原始读数未缩放）。
+// （row-major，长度 height*width 的 unsigned char 数组，8-bit 原始读数未缩放）。
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <chrono>
@@ -40,11 +40,12 @@ int main(int argc, char** argv) {
         Model_Release(model);
         return 1;
     }
-    printf(">>> input : C=%d H=%d W=%d (%d floats)\n", in_c, in_h, in_w, in_size);
+    printf(">>> input : C=%d H=%d W=%d (%d elements, %d bytes per image)\n",
+           in_c, in_h, in_w, in_size, in_h * in_w);
     printf(">>> output: %d floats\n", out_size);
 
     const int plane = in_h * in_w;
-    std::vector<float> img_if(plane), img_podf(plane);
+    std::vector<unsigned char> img_if(plane), img_podf(plane);
     std::vector<float> pred(out_size);
 
     // 预热：首次调用含 engine 首次调度开销，不计入统计
@@ -53,14 +54,14 @@ int main(int argc, char** argv) {
     }
 
     std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(0.0f, 255.0f);   // 模拟 8-bit 读数
+    std::uniform_int_distribution<int> dist(0, 255);   // 模拟 8-bit 读数
     std::vector<double> ms;
     ms.reserve(num_test);
 
     for (int i = 0; i < num_test; ++i) {
         for (int j = 0; j < plane; ++j) {
-            img_if[j] = dist(rng);
-            img_podf[j] = dist(rng);
+            img_if[j] = static_cast<unsigned char>(dist(rng));
+            img_podf[j] = static_cast<unsigned char>(dist(rng));
         }
         const auto t0 = std::chrono::steady_clock::now();
         const int n = Model_Infer(model, img_if.data(), img_podf.data(),

@@ -29,8 +29,8 @@ int MODEL_CALL Model_GetOutputSize(void* handle) {
 }
 
 int MODEL_CALL Model_Infer(void* handle,
-                           const float* img_if,
-                           const float* img_podf,
+                           const unsigned char* img_if,
+                           const unsigned char* img_podf,
                            float* out_vector,
                            int out_max_len) {
     if (!handle || !img_if || !img_podf || !out_vector || out_max_len <= 0) return -1;

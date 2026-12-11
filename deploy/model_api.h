@@ -30,22 +30,24 @@ extern "C" {
 // 初始化模型，返回句柄；失败返回 nullptr
 MODEL_API void* MODEL_CALL Model_Init(const char* engine_path);
 
-// 查询输入信息，返回输入 float 元素总数（失败返回 -1）
+// 查询输入信息，返回输入元素总数 C*H*W（失败返回 -1）
 //   channels / height / width 由 engine 读出，哈特曼模型为 2 / 256 / 256
+//   单幅图像为 height*width 个 unsigned char（8-bit 原始读数）
 MODEL_API int MODEL_CALL Model_GetInputInfo(void* handle, int* channels, int* height, int* width);
 
 // 查询输出长度（哈特曼模型为 296 = 148 子孔径 × 2），失败返回 -1
 MODEL_API int MODEL_CALL Model_GetOutputSize(void* handle);
 
 // 单次推理
-//   img_if / img_podf : 在焦 / 离焦 PSF 原始读数指针，各 height*width 个 float，
-//                       按行优先（row-major）排列，尺寸须为 engine 输入尺寸
+//   img_if / img_podf : 在焦 / 离焦 PSF 原始读数指针，各 height*width 个
+//                       unsigned char（8-bit），按行优先（row-major）排列，
+//                       尺寸须为 engine 输入尺寸
 //   out_vector        : 输出缓冲，长度至少 out_max_len
 //   out_max_len       : 调用方能容纳的长度（建议用 Model_GetOutputSize 查询）
 // 返回值：成功返回实际写入的长度，失败返回 -1
 MODEL_API int MODEL_CALL Model_Infer(void* handle,
-                                     const float* img_if,
-                                     const float* img_podf,
+                                     const unsigned char* img_if,
+                                     const unsigned char* img_podf,
                                      float* out_vector,
                                      int out_max_len);
 

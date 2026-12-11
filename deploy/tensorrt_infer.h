@@ -35,8 +35,9 @@ public:
     // 加载并反序列化 engine 文件
     bool loadEngine(const std::string& engine_path);
 
-    // 推理：输入两幅原始 PSF 读数，输出 296 个斜率 [x0,y0,x1,y1,...]
-    bool infer(const float* img_if, const float* img_podf, std::vector<float>& slopes);
+    // 推理：输入两幅 8-bit 原始 PSF 读数，输出 296 个斜率 [x0,y0,x1,y1,...]
+    bool infer(const unsigned char* img_if, const unsigned char* img_podf,
+               std::vector<float>& slopes);
 
     void getInputDims(int& channels, int& height, int& width) const {
         channels = input_channels_;
@@ -48,7 +49,8 @@ public:
 
 private:
     // 预处理：只做 x = raw / NORMALIZE_DIVISOR，不做 log1p
-    void preprocess(const float* img_if, const float* img_podf, float* input_buffer);
+    void preprocess(const unsigned char* img_if, const unsigned char* img_podf,
+                    float* input_buffer);
 
     Logger logger_;
     nvinfer1::IRuntime* runtime_ = nullptr;
