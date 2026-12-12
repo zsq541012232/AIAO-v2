@@ -47,7 +47,6 @@ public:
     int getOutputSize() const { return output_size_; }
 
 private:
-    // 预处理：只做 x = raw / NORMALIZE_DIVISOR，不做 log1p
     void preprocess(const unsigned char* img_if, const unsigned char* img_podf,
                     float* input_buffer);
 
