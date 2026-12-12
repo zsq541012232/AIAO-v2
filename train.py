@@ -7,7 +7,7 @@
     # 哈特曼：实测数据
     python train.py --task hartmann --data real --data_dir ../dataset/hartmann
 
-    # Zernike（原有任务）
+    # Zernike（输出为Zernike系数时）
     python train.py --task zernike --data_dir ../dataset/zernike
 
 输出：weights/<task>_<model>_best.pth、logs/<task>_history.csv、
