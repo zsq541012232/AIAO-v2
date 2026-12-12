@@ -3,7 +3,6 @@
 // TensorRT 推理封装（哈特曼斜率网络）
 //
 // 固定使用 TensorRT 8.6.1 API（getBindingIndex / enqueueV2）。
-// 本项目不提供 TensorRT 10.x 兼容分支。
 //
 // engine 约定（由 deploy/build_engine.py 生成）：
 //   binding "input"  : [1, 2, 256, 256] float32
