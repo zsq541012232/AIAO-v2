@@ -81,12 +81,11 @@ def main():
 
     if args.fp16:
         print("\n>>> 下一步：构建 TensorRT engine")
-        print(f"    python deploy/build_engine.py --onnx={args.out} "
-              f"--out=weights/hartmann.engine --fp16 --verify")
-        print("    或直接用 trtexec：")
+        print(f"    python deploy/build_engine.py --weights={args.weights} "
+              f"--onnx={args.out} --out=weights/hartmann.engine --fp16 --verify")
+        print("    或直接用 trtexec（静态 shape 模型，不要加 --shapes）：")
         print(f"    trtexec --onnx={args.out} --saveEngine=hartmann.engine \\")
-        print(f"            --fp16 --memPoolSize=workspace:1024 --shapes=input:1x"
-              f"{args.in_channels}x{args.image_size}x{args.image_size}")
+        print("            --fp16 --memPoolSize=workspace:1024")
 
 
 if __name__ == "__main__":

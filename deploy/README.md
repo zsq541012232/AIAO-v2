@@ -49,8 +49,11 @@ python deploy/build_engine.py --onnx weights/hartmann.onnx \
 
 ```bash
 trtexec --onnx=weights/hartmann.onnx --saveEngine=weights/hartmann.engine \
-        --fp16 --memPoolSize=workspace:1024 --shapes=input:1x2x256x256
+        --fp16 --memPoolSize=workspace:1024
 ```
+
+> ONNX 是静态 shape 模型（dummy input 写死），**不要加 `--shapes`**：
+> TensorRT 8.6 会报 `Static model does not take explicit shapes` 并直接构建失败。
 
 > engine 与显卡架构、TensorRT 版本绑定，**必须在目标机上构建**。
 

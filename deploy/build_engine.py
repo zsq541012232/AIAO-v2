@@ -5,7 +5,8 @@
 （离线环境通常装不上）：
 
   - ONNX：torch.onnx.export(model, dummy_input, ONNX_PATH, ...) 直接从 .pth 导出
-  - 构建：trtexec --onnx=... --saveEngine=... --fp16 --shapes=...
+    （dummy input 写死，导出的是静态 shape 模型，trtexec 不接受 --shapes）
+  - 构建：trtexec --onnx=... --saveEngine=... --fp16
   - 校验（可选）：trtexec --loadEngine=... --loadInputs=input:xxx.bin --dumpOutput
     跑一次推理，与 PyTorch 前向的结果比较
 
@@ -25,7 +26,7 @@
 
 等价的 trtexec 命令（脚本运行后也会打印）：
     trtexec --onnx=weights/hartmann.onnx --saveEngine=weights/hartmann.engine \
-            --fp16 --memPoolSize=workspace:1024 --shapes=input:1x2x256x256
+            --fp16 --memPoolSize=workspace:1024
 
 依赖：TensorRT 自带的 trtexec；--weights 另需 torch + numpy
 """
@@ -62,7 +63,7 @@ def parse_args():
     p.add_argument("--fp16", action="store_true", help="启用 FP16（Turing GPU 支持）")
     p.add_argument("--workspace", type=int, default=1024, help="workspace 上限（MB）")
     p.add_argument("--input_shape", type=str, default="1,2,256,256",
-                   help="输入 shape，逗号分隔；ONNX 含动态维度时用于固定 shape")
+                   help="输入 shape，逗号分隔；用于导出 dummy input 与校验输入")
     p.add_argument("--base_ch", type=int, default=24,
                    help="HartmannFFNet 基础通道数（需与训练时一致）")
     p.add_argument("--opset", type=int, default=17, help="ONNX opset 版本")
@@ -75,10 +76,6 @@ def parse_args():
     p.add_argument("--tolerance", type=float, default=2e-2,
                    help="FP16 下允许的最大绝对误差")
     return p.parse_args()
-
-
-def shape_str(text):
-    return "x".join(str(int(x)) for x in text.split(","))
 
 
 def shape_tuple(text):
@@ -176,11 +173,12 @@ def export_onnx(net, args):
 
 
 def build(args, trtexec):
+    # ONNX 由固定 dummy input 导出，是静态 shape 模型，
+    # trtexec 对静态模型传 --shapes 会直接报 "Static model does not take explicit shapes"
     cmd = [trtexec,
            f"--onnx={args.onnx}",
            f"--saveEngine={args.out}",
-           f"--memPoolSize=workspace:{args.workspace}",
-           f"--shapes=input:{shape_str(args.input_shape)}"]
+           f"--memPoolSize=workspace:{args.workspace}"]
     if args.fp16:
         cmd.append("--fp16")
     if args.verbose:
