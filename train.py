@@ -10,7 +10,8 @@
     # Zernike（输出为Zernike系数时）
     python train.py --task zernike --data_dir ../dataset/zernike
 
-输出：weights/<task>_<model>_best.pth、logs/<task>_history.csv、
+输出：weights/<model>_best.pth（模型名不含任务前缀时为
+      weights/<task>_<model>_best.pth）、logs/<task>_history.csv、
       results/<task>_curves.png
 """
 import argparse
@@ -215,8 +216,10 @@ def main():
         epochs=args.epochs, pct_start=0.1)
 
     history, best = [], float("inf")
+    # 模型名已带任务前缀时不重复拼接：hartmann/hartmann → hartmann_best.pth
+    task_prefix = "" if model_name.startswith(args.task) else f"{args.task}_"
     ckpt = os.path.join(args.out_root, "weights",
-                        f"{args.task}_{model_name}_best.pth")
+                        f"{task_prefix}{model_name}_best.pth")
 
     for ep in range(args.epochs):
         t0 = time.time()

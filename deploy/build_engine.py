@@ -17,7 +17,7 @@
 
 用法：
     # 从 .pth 出发（导出 ONNX + 构建 + 校验）
-    python deploy/build_engine.py --weights weights/hartmann_hartmann_best.pth \
+    python deploy/build_engine.py --weights weights/hartmann_best.pth \
         --out weights/hartmann.engine --fp16 --verify
 
     # 已有 ONNX 时只构建（校验需要 --weights 提供 PyTorch 参考值）

@@ -42,8 +42,7 @@ AIAO/
 │   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
 ├── train.py                    统一训练入口（--task）
-├── test.py                     统一测试入口（--task）
-└── export_onnx.py              PyTorch → ONNX
+└── test.py                     统一测试入口（--task）
 ```
 
 **已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
@@ -59,7 +58,7 @@ AIAO/
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 pip install numpy pandas matplotlib pillow tqdm scikit-learn
 # 导出与部署
-pip install onnx onnxruntime            # ONNX 导出与校验
+pip install onnx                       # ONNX 导出
 ```
 
 部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（Quadro RTX 4000 Turing，SM 75）。
@@ -81,14 +80,10 @@ python train.py --task hartmann --data real --data_dir ../dataset/hartmann --epo
 python train.py --task zernike --data_dir ../dataset/def-onf-if/imgData-rr-z48
 
 # 测试
-python test.py --task hartmann --data sim --weights weights/hartmann_hartmann_best.pth
+python test.py --task hartmann --data sim --weights weights/hartmann_best.pth
 
-# 导出 ONNX
-python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
-    --out weights/hartmann.onnx --verify
-
-# ONNX → TensorRT engine（sm_75 + FP16）
-python deploy/build_engine.py --weights weights/hartmann_hartmann_best.pth \
+# pth → ONNX → TensorRT engine（sm_75 + FP16）
+python deploy/build_engine.py --weights weights/hartmann_best.pth \
     --out weights/hartmann.engine --fp16 --verify
 
 # 编译 C++ 推理库
@@ -175,9 +170,8 @@ PSF 对 [B,2,256,256]
 完整说明见 [`deploy/README.md`](deploy/README.md)。链路：
 
 ```
-train.py               → weights/hartmann_hartmann_best.pth
-export_onnx.py         → weights/hartmann.onnx
-deploy/build_engine.py → weights/hartmann.engine   （sm_75 + FP16）
+train.py               → weights/hartmann_best.pth
+deploy/build_engine.py → weights/hartmann.onnx → weights/hartmann.engine   （sm_75 + FP16）
 deploy/*.cpp           → model_infer.dll / libmodel_infer.so
 ```
 

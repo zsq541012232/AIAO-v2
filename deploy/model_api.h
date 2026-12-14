@@ -2,7 +2,7 @@
 // ---------------------------------------------------------------------------
 // C 接口：哈特曼斜率推理（TensorRT）
 //
-//   engine 由 deploy/build_engine.py 从 export_onnx.py 导出的 ONNX 生成，
+//   engine 由 deploy/build_engine.py 从 .pth 导出的 ONNX 生成，
 //   只有两个 binding，名字必须是 "input" / "output"：
 //     input : NCHW [1, 2, 256, 256] float32
 //     output: [1, 296] float32，展平顺序 [x0, y0, x1, y1, ...]

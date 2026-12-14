@@ -2,15 +2,15 @@
 """统一测试 / 评估入口。
 
     # 哈特曼（仿真，含波前残差分解）
-    python test.py --task hartmann --data sim --weights weights/hartmann_hartmann_best.pth
+    python test.py --task hartmann --data sim --weights weights/hartmann_best.pth
 
     # 哈特曼（实测）
     python test.py --task hartmann --data real --data_dir ../dataset/hartmann \
-        --weights weights/hartmann_hartmann_best.pth
+        --weights weights/hartmann_best.pth
 
     # Zernike
     python test.py --task zernike --data_dir ../dataset/def-onf-if/imgData-rr-z48 \
-        --weights weights/zernike_zernike_unet_best.pth
+        --weights weights/zernike_unet_best.pth
 
 输出：results/<task>_test_summary.txt、results/<task>_samples.csv、
       results/<task>_*.png、results/<task>_samples_plots/
