@@ -74,7 +74,7 @@ def parse_args():
                    help="用 trtexec 跑一次 engine，与 PyTorch 前向比较数值误差"
                         "（需要 --weights）")
     p.add_argument("--tolerance", type=float, default=2e-2,
-                   help="FP16 下允许的最大绝对误差")
+                   help="允许的最大相对误差（最大绝对误差 / max|ref|）")
     return p.parse_args()
 
 
@@ -278,8 +278,8 @@ def verify(args, trtexec, net):
     err = float(np.abs(ref - got).max())
     rel = err / (float(np.abs(ref).max()) + 1e-12)
     print(f">>> 校验：PyTorch {ref.shape} vs engine {got.shape}")
-    print(f"    最大绝对误差 {err:.3e}，相对 {rel:.3e}（容差 {args.tolerance:.1e}）")
-    if err > args.tolerance:
+    print(f"    最大绝对误差 {err:.3e}，相对 {rel:.3e}（相对容差 {args.tolerance:.1e}）")
+    if rel > args.tolerance:
         print("    !!! 误差超出容差：若用了 FP16 可先试不加 --fp16 对比")
     else:
         print("    一致 ✓")
