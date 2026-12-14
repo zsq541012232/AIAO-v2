@@ -249,17 +249,18 @@ def verify(args, trtexec, net):
         ref = net(torch.from_numpy(x_in)).numpy()
 
     with tempfile.TemporaryDirectory() as tmp:
-        in_bin = os.path.join(tmp, "input.bin")
-        x_in.tofile(in_bin)
-        cmd = [trtexec,
-               f"--loadEngine={args.out}",
-               f"--loadInputs=input:{in_bin}",
+        x_in.tofile(os.path.join(tmp, "input.bin"))
+        # --loadInputs=<name>:<file> 按冒号切分，Windows 绝对路径里的盘符冒号
+        # （C:\...）会让 trtexec 把 "input:C" 当成张量名，所以切到临时目录只传文件名
+        cmd = [os.path.abspath(trtexec),
+               f"--loadEngine={os.path.abspath(args.out)}",
+               "--loadInputs=input:input.bin",
                "--dumpOutput",
                "--iterations=1", "--warmUp=0", "--duration=0", "--streams=1"]
         if args.verbose:
             cmd.append("--verbose")
         print(">>> 用 trtexec 跑一次 engine...")
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+        proc = subprocess.run(cmd, cwd=tmp, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True,
                               errors="replace")
     if proc.returncode != 0:
@@ -269,8 +270,8 @@ def verify(args, trtexec, net):
     got = parse_dump_output(proc.stdout, "output", int(ref.size))
     if got is None:
         print(">>> 未能从 trtexec --dumpOutput 输出中解析出 engine 结果，跳过数值比较")
-        print("    可手动执行下面命令查看 engine 输出：")
-        print("    " + " ".join(cmd[:2]) + " --loadInputs=input:<float32 原始数据> --dumpOutput")
+        print("    可手动执行下面命令查看 engine 输出（在 input.bin 所在目录）：")
+        print("    " + " ".join(cmd[:2]) + " --loadInputs=input:input.bin --dumpOutput")
         return
 
     got = got.reshape(ref.shape)
