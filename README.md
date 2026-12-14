@@ -38,7 +38,7 @@ AIAO/
 │   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（固定 TensorRT 8.6.1 API）
 │   ├── model_dll.cpp           DLL / SO 导出实现
 │   ├── api_tst.cpp             示例 + 延迟统计
-│   ├── build_engine.py         ONNX → engine（sm_75 / FP16 / 数值校验）
+│   ├── build_engine.py         pth → ONNX → engine（sm_75 / FP16 / 数值校验）
 │   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
 ├── train.py                    统一训练入口（--task）
@@ -63,8 +63,8 @@ pip install onnx onnxruntime            # ONNX 导出与校验
 ```
 
 部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（Quadro RTX 4000 Turing，SM 75）。
-构建 engine **不需要** `tensorrt` / `cuda-python` 这两个 Python 包，
-`deploy/build_engine.py` 只调用 TensorRT 自带的 `trtexec` 可执行文件。
+构建 engine **不需要** `tensorrt` / `cuda-python` / `onnxruntime` 这几个 Python 包，
+`deploy/build_engine.py` 用 `torch.onnx.export` 导出 ONNX，并只调用 TensorRT 自带的 `trtexec` 可执行文件。
 
 ---
 
@@ -88,7 +88,7 @@ python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
     --out weights/hartmann.onnx --verify
 
 # ONNX → TensorRT engine（sm_75 + FP16）
-python deploy/build_engine.py --onnx weights/hartmann.onnx \
+python deploy/build_engine.py --weights weights/hartmann_hartmann_best.pth \
     --out weights/hartmann.engine --fp16 --verify
 
 # 编译 C++ 推理库

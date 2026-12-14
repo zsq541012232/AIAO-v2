@@ -8,7 +8,7 @@
 ```
 train.py            → weights/hartmann_hartmann_best.pth
 export_onnx.py      → weights/hartmann.onnx      （binding: input / output）
-deploy/build_engine.py → weights/hartmann.engine （sm_75 + FP16）
+deploy/build_engine.py → weights/hartmann.engine （sm_75 + FP16；也可直接从 .pth 导出 ONNX）
 deploy/*.cpp        → model_infer.dll / libmodel_infer.so + api_tst
 ```
 
@@ -27,15 +27,21 @@ python export_onnx.py --weights weights/hartmann_hartmann_best.pth \
 目标环境 **NVIDIA Quadro RTX 4000（Turing，sm_75）**：CUDA 11.8、TensorRT **8.6.1**。本项目固定使用 TensorRT 8.6.1，不兼容 TensorRT 10.x API。
 
 ```bash
-python deploy/build_engine.py --onnx weights/hartmann.onnx \
+# 直接从 .pth 出发：torch.onnx.export 导出 ONNX → 构建 engine → 校验
+python deploy/build_engine.py --weights weights/hartmann_hartmann_best.pth \
     --out weights/hartmann.engine --fp16 --verify
+
+# 已有 ONNX 时只构建（不导出）
+python deploy/build_engine.py --onnx weights/hartmann.onnx \
+    --out weights/hartmann.engine --fp16
 ```
 
-脚本**不依赖** `tensorrt` / `cuda-python` 这两个 Python 包（离线环境常装不上），
-只调用 TensorRT 自带的 `trtexec`：打印 GPU 的 compute capability 并提示是否符合 7.5，
-固定输入 shape 为 `1x2x256x256`，设置 workspace 上限；
-加 `--verify` 时再用 `trtexec --loadInputs` 跑一次 engine，与 onnxruntime 比较误差
-（`--verify` 只需要 `numpy` + `onnxruntime`）。
+脚本**不依赖** `onnxruntime`，也不依赖 `tensorrt` / `cuda-python` 这两个 Python 包
+（离线环境常装不上），只调用 TensorRT 自带的 `trtexec`：打印 GPU 的 compute capability
+并提示是否符合 7.5，固定输入 shape 为 `1x2x256x256`，设置 workspace 上限。
+给出 `--weights` 时用 `torch.onnx.export(model, dummy_input, ONNX_PATH, ...)` 导出 ONNX；
+加 `--verify` 时再用 `trtexec --loadInputs` 跑一次 engine，与 PyTorch 前向结果比较误差
+（`--verify` 需要 `--weights`，依赖 `torch` + `numpy`）。
 
 `trtexec` 查找顺序：`--trtexec` 参数 → 环境变量 `TRTEXEC` → `PATH` → `TENSORRT_ROOT/bin`。
 

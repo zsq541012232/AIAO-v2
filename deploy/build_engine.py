@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""ONNX → TensorRT engine（目标显卡：Quadro RTX 4000 Turing，sm_75）。
+"""pth → ONNX → TensorRT engine（目标显卡：Quadro RTX 4000 Turing，sm_75）。
 
-不依赖 tensorrt / cuda-python 这两个 Python 包（离线环境通常装不上），
-全部通过 TensorRT 自带的 trtexec 可执行文件完成：
+不依赖 onnxruntime，也不依赖 tensorrt / cuda-python 这两个 Python 包
+（离线环境通常装不上）：
 
+  - ONNX：torch.onnx.export(model, dummy_input, ONNX_PATH, ...) 直接从 .pth 导出
   - 构建：trtexec --onnx=... --saveEngine=... --fp16 --shapes=...
   - 校验（可选）：trtexec --loadEngine=... --loadInputs=input:xxx.bin --dumpOutput
-    跑一次推理，与 onnxruntime 的结果比较
+    跑一次推理，与 PyTorch 前向的结果比较
 
 脚本仍然负责：
   - 固定输入 shape、FP16、workspace 一次配好，避免每次手抄参数
@@ -14,14 +15,19 @@
   - 找不到 trtexec 时直接报错，并提示 --trtexec / TENSORRT_ROOT / TRTEXEC
 
 用法：
-    python deploy/build_engine.py --onnx weights/hartmann.onnx \
+    # 从 .pth 出发（导出 ONNX + 构建 + 校验）
+    python deploy/build_engine.py --weights weights/hartmann_hartmann_best.pth \
         --out weights/hartmann.engine --fp16 --verify
+
+    # 已有 ONNX 时只构建（校验需要 --weights 提供 PyTorch 参考值）
+    python deploy/build_engine.py --onnx weights/hartmann.onnx \
+        --out weights/hartmann.engine --fp16
 
 等价的 trtexec 命令（脚本运行后也会打印）：
     trtexec --onnx=weights/hartmann.onnx --saveEngine=weights/hartmann.engine \
             --fp16 --memPoolSize=workspace:1024 --shapes=input:1x2x256x256
 
-依赖：TensorRT 自带的 trtexec；--verify 另需 numpy + onnxruntime
+依赖：TensorRT 自带的 trtexec；--weights 另需 torch + numpy
 """
 import argparse
 import os
@@ -40,20 +46,32 @@ TARGET_SM = (7, 5)
 FLOAT_TOKEN = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
 LOG_PREFIX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)+")
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 
 def parse_args():
-    p = argparse.ArgumentParser(description="ONNX → TensorRT engine（调用 trtexec）")
-    p.add_argument("--onnx", type=str, required=True, help="输入 ONNX 路径")
+    p = argparse.ArgumentParser(description="pth → ONNX → TensorRT engine（调用 trtexec）")
+    p.add_argument("--weights", type=str, default=None,
+                   help="PyTorch 权重 .pth；给出时用 torch.onnx.export 导出 ONNX，"
+                        "并作为 --verify 的参考")
+    p.add_argument("--onnx", type=str, default="weights/hartmann.onnx",
+                   help="ONNX 路径：给出 --weights 时为导出目标，否则为已有 ONNX")
     p.add_argument("--out", type=str, default="weights/hartmann.engine")
     p.add_argument("--fp16", action="store_true", help="启用 FP16（Turing GPU 支持）")
     p.add_argument("--workspace", type=int, default=1024, help="workspace 上限（MB）")
     p.add_argument("--input_shape", type=str, default="1,2,256,256",
                    help="输入 shape，逗号分隔；ONNX 含动态维度时用于固定 shape")
+    p.add_argument("--base_ch", type=int, default=24,
+                   help="HartmannFFNet 基础通道数（需与训练时一致）")
+    p.add_argument("--opset", type=int, default=17, help="ONNX opset 版本")
     p.add_argument("--trtexec", type=str, default=None,
                    help="trtexec 可执行文件路径（默认按 TRTEXEC / PATH / TENSORRT_ROOT 查找）")
     p.add_argument("--verbose", action="store_true", help="打印 trtexec 详细日志")
     p.add_argument("--verify", action="store_true",
-                   help="用 trtexec 跑一次 engine，与 onnxruntime 比较数值误差")
+                   help="用 trtexec 跑一次 engine，与 PyTorch 前向比较数值误差"
+                        "（需要 --weights）")
     p.add_argument("--tolerance", type=float, default=2e-2,
                    help="FP16 下允许的最大绝对误差")
     return p.parse_args()
@@ -118,6 +136,45 @@ def check_gpu():
               f"engine 只能在与构建机相同 SM 的显卡上使用")
 
 
+# ---------------------------------------------------------------------------
+# pth → ONNX：torch.onnx.export(model, dummy_input, ONNX_PATH, ...)
+# ---------------------------------------------------------------------------
+def load_model(args):
+    """按训练时的方式加载 HartmannFFNet（CPU，eval）。"""
+    import torch
+
+    from models import build_model
+
+    shape = shape_tuple(args.input_shape)
+    net = build_model("hartmann", base_ch=args.base_ch, in_channels=shape[1])
+    ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+    sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
+    net.load_state_dict(sd)
+    net.eval()
+    print(f">>> 权重: {args.weights}")
+    print(f"    参数量 {net.num_parameters()/1e6:.3f} M，输出维度 {net.out_dim}")
+    return net
+
+
+def export_onnx(net, args):
+    """torch.onnx.export(model, dummy_input, ONNX_PATH, ...)。"""
+    import torch
+
+    shape = shape_tuple(args.input_shape)
+    dummy_input = torch.rand(*shape)
+    os.makedirs(os.path.dirname(os.path.abspath(args.onnx)), exist_ok=True)
+    torch.onnx.export(
+        net, dummy_input, args.onnx,
+        input_names=["input"], output_names=["output"],
+        opset_version=args.opset,
+        do_constant_folding=True,
+        dynamo=False,
+    )
+    size_kb = os.path.getsize(args.onnx) / 1024
+    print(f">>> 已导出 ONNX: {args.onnx}  ({size_kb:.0f} KB, opset {args.opset})")
+    print(f"    input : {list(shape)}  output: [1, {net.out_dim}]")
+
+
 def build(args, trtexec):
     cmd = [trtexec,
            f"--onnx={args.onnx}",
@@ -149,7 +206,7 @@ def build(args, trtexec):
 
 
 # ---------------------------------------------------------------------------
-# 校验：engine（trtexec）vs onnxruntime
+# 校验：engine（trtexec）vs PyTorch
 # ---------------------------------------------------------------------------
 def parse_dump_output(text, tensor_name, count):
     """从 trtexec --dumpOutput 的输出里取出某个输出张量的前 count 个数值。
@@ -180,12 +237,8 @@ def parse_dump_output(text, tensor_name, count):
     return np.asarray(vals[:count], dtype=np.float32)
 
 
-def verify(args, trtexec):
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        print(">>> 未安装 onnxruntime，跳过校验（pip install onnxruntime）")
-        return
+def verify(args, trtexec, net):
+    import torch
 
     shape = shape_tuple(args.input_shape)
     rng = np.random.default_rng(0)
@@ -194,8 +247,8 @@ def verify(args, trtexec):
     x = rng.random(shape).astype(np.float32) * 255.0
     x_in = (x / 255.0).astype(np.float32)
 
-    sess = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
-    ref = sess.run(["output"], {"input": x_in})[0]
+    with torch.no_grad():
+        ref = net(torch.from_numpy(x_in)).numpy()
 
     with tempfile.TemporaryDirectory() as tmp:
         in_bin = os.path.join(tmp, "input.bin")
@@ -225,7 +278,7 @@ def verify(args, trtexec):
     got = got.reshape(ref.shape)
     err = float(np.abs(ref - got).max())
     rel = err / (float(np.abs(ref).max()) + 1e-12)
-    print(f">>> 校验：ONNX {ref.shape} vs engine {got.shape}")
+    print(f">>> 校验：PyTorch {ref.shape} vs engine {got.shape}")
     print(f"    最大绝对误差 {err:.3e}，相对 {rel:.3e}（容差 {args.tolerance:.1e}）")
     if err > args.tolerance:
         print("    !!! 误差超出容差：若用了 FP16 可先试不加 --fp16 对比")
@@ -235,8 +288,6 @@ def verify(args, trtexec):
 
 def main():
     args = parse_args()
-    if not os.path.exists(args.onnx):
-        raise SystemExit(f"!!! 找不到 ONNX: {args.onnx}")
 
     trtexec = find_trtexec(args.trtexec)
     if trtexec is None:
@@ -244,10 +295,23 @@ def main():
             "!!! 找不到 trtexec：请把 TensorRT 的 bin 目录加入 PATH，"
             "或用 --trtexec 指定路径，或设置环境变量 TRTEXEC / TENSORRT_ROOT")
 
+    net = None
+    if args.weights:
+        if not os.path.exists(args.weights):
+            raise SystemExit(f"!!! 找不到权重: {args.weights}")
+        net = load_model(args)
+        export_onnx(net, args)
+    elif not os.path.exists(args.onnx):
+        raise SystemExit(f"!!! 找不到 ONNX: {args.onnx}（用 --weights 从 .pth 导出，"
+                         "或用 --onnx 指定已有 ONNX）")
+
     check_gpu()
     build(args, trtexec)
     if args.verify:
-        verify(args, trtexec)
+        if net is None:
+            print(">>> 未提供 --weights，没有 PyTorch 参考值，跳过校验")
+        else:
+            verify(args, trtexec, net)
 
 
 if __name__ == "__main__":
