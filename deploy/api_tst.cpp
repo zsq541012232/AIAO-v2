@@ -10,11 +10,13 @@
 //   Linux   : ./api_tst weights/hartmann.engine --data ../dataset/hartmann
 //
 // 数据目录约定（与 datasets/hartmann.py 一致，扩展名换成下面支持的格式）：
-//     IFimg{idx}.raw|.bin|.pgm    在焦 PSF
-//     DFimg{idx}.raw|.bin|.pgm    离焦 PSF
-//     HSSlop{idx}.txt             斜率标签，每行一个数，共 296 个（可选）
+//     IFimg{idx}.bmp|.raw|.bin|.pgm    在焦 PSF
+//     DFimg{idx}.bmp|.raw|.bin|.pgm    离焦 PSF
+//     HSSlop{idx}.txt                  斜率标签，每行一个数，共 296 个（可选）
 //
 // 图像格式（零依赖，不引入 OpenCV）：
+//     .bmp        : 未压缩（BI_RGB）8 / 24 / 32 bit，bottom-up 自动翻转成
+//                   top-down，彩色按 PIL convert("L") 的权重转灰度
 //     .raw / .bin : 原始 8-bit 灰度读数，row-major，文件大小必须等于 H*W 字节
 //     .pgm        : 二进制 P5，maxval <= 255
 //   尺寸必须等于 engine 输入尺寸（256x256），不符的样本打印原因后跳过。
@@ -76,6 +78,114 @@ bool read_pgm(const fs::path& p, std::vector<unsigned char>& pixels,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// BMP（未压缩 BI_RGB，8 / 24 / 32 bit）→ 8-bit 灰度，top-down row-major
+// ---------------------------------------------------------------------------
+unsigned read_u16(const unsigned char* p) {
+    return static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8);
+}
+
+unsigned read_u32(const unsigned char* p) {
+    return static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8) |
+           (static_cast<unsigned>(p[2]) << 16) |
+           (static_cast<unsigned>(p[3]) << 24);
+}
+
+int read_i32(const unsigned char* p) { return static_cast<int>(read_u32(p)); }
+
+bool read_bmp(const fs::path& p, std::vector<unsigned char>& pixels,
+              int& w, int& h, std::string& why) {
+    std::vector<unsigned char> buf;
+    if (!read_file_bytes(p, buf)) {
+        why = "无法读取文件";
+        return false;
+    }
+    if (buf.size() < 54 || buf[0] != 'B' || buf[1] != 'M') {
+        why = "不是 BMP 文件";
+        return false;
+    }
+    const unsigned off_bits = read_u32(&buf[10]);
+    const unsigned info_size = read_u32(&buf[14]);
+    if (info_size < 40) {
+        why = "不支持的 DIB 头（需 BITMAPINFOHEADER 及以上）";
+        return false;
+    }
+
+    const int width = read_i32(&buf[18]);
+    const int raw_height = read_i32(&buf[22]);      // 负数表示 top-down
+    const unsigned bpp = read_u16(&buf[28]);
+    const unsigned compression = read_u32(&buf[30]);
+    unsigned clr_used = read_u32(&buf[46]);
+
+    if (width <= 0 || raw_height == 0) {
+        why = "BMP 宽高非法";
+        return false;
+    }
+    if (compression != 0) {
+        why = "仅支持未压缩 BMP（BI_RGB）";
+        return false;
+    }
+    if (bpp != 8 && bpp != 24 && bpp != 32) {
+        why = "仅支持 8 / 24 / 32 bit BMP，实际 " + std::to_string(bpp) + " bit";
+        return false;
+    }
+
+    const int height = raw_height < 0 ? -raw_height : raw_height;
+    const bool bottom_up = raw_height > 0;
+    const size_t stride = (static_cast<size_t>(width) * bpp + 31) / 32 * 4;
+    if (static_cast<size_t>(off_bits) + stride * static_cast<size_t>(height) >
+        buf.size()) {
+        why = "BMP 像素数据不完整";
+        return false;
+    }
+
+    const unsigned char* data = buf.data() + off_bits;
+    const unsigned char* pal = buf.data() + 14 + info_size;
+    if (bpp == 8) {
+        if (clr_used == 0) clr_used = 256;
+        if (14 + static_cast<size_t>(info_size) +
+                static_cast<size_t>(clr_used) * 4 > buf.size()) {
+            why = "BMP 调色板不完整";
+            return false;
+        }
+    }
+
+    std::vector<unsigned char> out(static_cast<size_t>(width) *
+                                   static_cast<size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        const size_t src_row = static_cast<size_t>(bottom_up ? height - 1 - y : y);
+        const unsigned char* row = data + stride * src_row;
+        unsigned char* dst = out.data() + static_cast<size_t>(width) *
+                                            static_cast<size_t>(y);
+        for (int x = 0; x < width; ++x) {
+            unsigned char r = 0, g = 0, b = 0;
+            if (bpp == 8) {
+                const unsigned idx = row[x];
+                if (idx >= clr_used) {
+                    why = "BMP 调色板索引越界";
+                    return false;
+                }
+                const unsigned char* e = pal + idx * 4;   // B G R A
+                b = e[0];
+                g = e[1];
+                r = e[2];
+            } else {
+                const unsigned char* px = row + static_cast<size_t>(x) * (bpp / 8);
+                b = px[0];
+                g = px[1];
+                r = px[2];
+            }
+            // 与训练侧 PIL convert("L") 相同的 ITU-R 601-2 权重
+            dst[x] = static_cast<unsigned char>(0.299 * r + 0.587 * g + 0.114 * b +
+                                                0.5);
+        }
+    }
+    pixels.swap(out);
+    w = width;
+    h = height;
+    return true;
+}
+
 // 读入单幅 8-bit 灰度图；尺寸不是 expect_w x expect_h 时返回 false 并给出原因
 bool load_image_8bit(const fs::path& p, int expect_w, int expect_h,
                      std::vector<unsigned char>& out, std::string& why) {
@@ -85,11 +195,14 @@ bool load_image_8bit(const fs::path& p, int expect_w, int expect_h,
     });
     const size_t plane = static_cast<size_t>(expect_w) * static_cast<size_t>(expect_h);
 
-    if (ext == ".pgm") {
+    const bool sized = (ext == ".bmp" || ext == ".pgm");
+    if (sized) {
         int w = 0, h = 0;
         std::vector<unsigned char> px;
-        if (!read_pgm(p, px, w, h)) {
-            why = "PGM 解析失败（需二进制 P5，maxval <= 255）";
+        const bool ok = (ext == ".bmp") ? read_bmp(p, px, w, h, why)
+                                        : read_pgm(p, px, w, h);
+        if (!ok) {
+            if (ext == ".pgm") why = "PGM 解析失败（需二进制 P5，maxval <= 255）";
             return false;
         }
         if (w != expect_w || h != expect_h) {
@@ -144,7 +257,7 @@ bool all_digits(const std::string& s) {
 }
 
 std::vector<Pair> collect_pairs(const fs::path& dir) {
-    const char* const kExts[] = {".raw", ".bin", ".pgm"};
+    const char* const kExts[] = {".bmp", ".raw", ".bin", ".pgm"};
     const std::string kIf = "IFimg", kDf = "DFimg";
 
     std::map<std::string, fs::path> ifs, dfs;
@@ -219,7 +332,7 @@ int run_real_data(void* model, int in_h, int in_w, int out_size,
     }
     std::vector<Pair> pairs = collect_pairs(data_dir);
     if (pairs.empty()) {
-        fprintf(stderr, "!!! %s 下没有成对的 IFimg{idx} / DFimg{idx}（.raw/.bin/.pgm）\n",
+        fprintf(stderr, "!!! %s 下没有成对的 IFimg{idx} / DFimg{idx}（.bmp/.raw/.bin/.pgm）\n",
                 data_dir.c_str());
         return 1;
     }
@@ -375,7 +488,7 @@ int run_random(void* model, int in_h, int in_w, int out_size, int num_test,
 void print_usage(const char* prog) {
     printf("usage: %s <engine> [--data <dir>] [--max N] [--print]\n"
            "  <engine>      engine 文件路径（默认 weights/hartmann.engine）\n"
-           "  --data <dir>  真实数据目录：IFimg{idx}/DFimg{idx} (.raw/.bin/.pgm)，\n"
+           "  --data <dir>  真实数据目录：IFimg{idx}/DFimg{idx} (.bmp/.raw/.bin/.pgm)，\n"
            "                有 HSSlop{idx}.txt 时对比误差；不给则用随机数据测延迟\n"
            "  --max N       真实数据模式下最多跑前 N 对\n"
            "  --print       打印每个样本的斜率（真实数据）/ 前 3 次结果（随机数据）\n"

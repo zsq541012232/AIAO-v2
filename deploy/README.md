@@ -88,13 +88,16 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine --data D:/dataset/hartma
 
 ```
 <data_dir>/
-    IFimg{idx}.raw|.bin|.pgm    在焦 PSF
-    DFimg{idx}.raw|.bin|.pgm    离焦 PSF
-    HSSlop{idx}.txt             斜率标签，296 个数（可选，有则对比误差）
+    IFimg{idx}.bmp|.raw|.bin|.pgm    在焦 PSF
+    DFimg{idx}.bmp|.raw|.bin|.pgm    离焦 PSF
+    HSSlop{idx}.txt                  斜率标签，296 个数（可选，有则对比误差）
 ```
 
-- **零依赖**：不引入 OpenCV，`.raw` / `.bin` 是原始 8-bit 灰度读数（row-major，文件大小必须等于
-  `H*W` 字节），`.pgm` 是二进制 P5 且 `maxval <= 255`
+- **零依赖**：不引入 OpenCV，支持
+  - `.bmp`：未压缩（BI_RGB）8 / 24 / 32 bit，bottom-up 自动翻转成 top-down，
+    彩色按 PIL `convert("L")` 的权重（0.299 / 0.587 / 0.114）转灰度，与训练侧一致
+  - `.raw` / `.bin`：原始 8-bit 灰度读数，row-major，文件大小必须等于 `H*W` 字节
+  - `.pgm`：二进制 P5 且 `maxval <= 255`
 - 尺寸必须等于 engine 输入尺寸（256×256），不符的样本打印原因后**跳过**，不做隐式 resize
 - 只有 `IFimg` / `DFimg` 索引齐全的才成对推理；`--max N` 只跑前 N 对
 - 输出含 NaN/Inf 的样本会告警；`--print` 打印每个样本的斜率与逐样本 RMSE
