@@ -67,7 +67,11 @@ cmake --build build --config Release
 ## 3. 运行示例
 
 ```bash
+# 随机数据：只测接口与延迟
 build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
+
+# 真实数据：读取目录里成对的 PSF 图像逐对推理
+build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine --data D:/dataset/hartmann --print
 ```
 
 输出示例：
@@ -76,6 +80,34 @@ build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
 >>> input : C=2 H=256 W=256 (131072 elements, 65536 bytes per image)
 >>> output: 296 floats
 >>> 200 runs  mean=0.412 ms  median=0.398 ms  min=0.371 ms  p99=0.503 ms
+```
+
+### `--data` 真实数据模式
+
+数据目录约定与 `datasets/hartmann.py` 一致，扩展名换成下列格式之一：
+
+```
+<data_dir>/
+    IFimg{idx}.raw|.bin|.pgm    在焦 PSF
+    DFimg{idx}.raw|.bin|.pgm    离焦 PSF
+    HSSlop{idx}.txt             斜率标签，296 个数（可选，有则对比误差）
+```
+
+- **零依赖**：不引入 OpenCV，`.raw` / `.bin` 是原始 8-bit 灰度读数（row-major，文件大小必须等于
+  `H*W` 字节），`.pgm` 是二进制 P5 且 `maxval <= 255`
+- 尺寸必须等于 engine 输入尺寸（256×256），不符的样本打印原因后**跳过**，不做隐式 resize
+- 只有 `IFimg` / `DFimg` 索引齐全的才成对推理；`--max N` 只跑前 N 对
+- 输出含 NaN/Inf 的样本会告警；`--print` 打印每个样本的斜率与逐样本 RMSE
+
+jpg / png 先转成 raw：
+
+```python
+import glob, os, sys
+from PIL import Image
+
+for p in glob.glob(os.path.join(sys.argv[1], "*img*.jpg")):
+    with open(os.path.splitext(p)[0] + ".raw", "wb") as f:
+        f.write(Image.open(p).convert("L").tobytes())
 ```
 
 ## 接口约定
