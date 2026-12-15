@@ -66,51 +66,33 @@ cmake --build build --config Release
 
 ## 3. 运行示例
 
-```bash
-# 随机数据：只测接口与延迟
-build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine 200
+`api_tst` 是一个尽量短的验证程序：读真实数据 → 推理 → 打印斜率。
 
-# 真实数据：读取目录里成对的 PSF 图像逐对推理
-build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine --data D:/dataset/hartmann --print
+```bash
+# <engine> <数据目录> [起始索引=1] [样本数=10]
+build/bin/api_tst.exe D:/AIforAO/deploy/hartmann.engine D:/dataset/hartmann 1 50
 ```
+
+数据目录（与 `datasets/hartmann.py` 的命名一致，索引从 `起始索引` 连续取 `样本数` 个）：
+
+```
+<data_dir>/
+    IFimg{idx}.bmp    在焦 PSF
+    DFimg{idx}.bmp    离焦 PSF
+```
+
+- 只支持 **8-bit 灰度、未压缩**的 BMP（调色板按恒等灰度处理），不依赖 OpenCV，
+  也不使用 `std::filesystem`（老编译器没有）
+- bottom-up（`biHeight > 0`）会自动翻转成 top-down，行按 4 字节对齐读取
+- 尺寸不是 engine 输入尺寸（256×256）、不是 8 bit 或文件读不到时，打印 `[skip]` 后跳过
+- 输出含 NaN/Inf 时在行尾标 `!!! NaN/Inf`
 
 输出示例：
 
 ```
->>> input : C=2 H=256 W=256 (131072 elements, 65536 bytes per image)
->>> output: 296 floats
->>> 200 runs  mean=0.412 ms  median=0.398 ms  min=0.371 ms  p99=0.503 ms
-```
-
-### `--data` 真实数据模式
-
-数据目录约定与 `datasets/hartmann.py` 一致，扩展名换成下列格式之一：
-
-```
-<data_dir>/
-    IFimg{idx}.bmp|.raw|.bin|.pgm    在焦 PSF
-    DFimg{idx}.bmp|.raw|.bin|.pgm    离焦 PSF
-    HSSlop{idx}.txt                  斜率标签，296 个数（可选，有则对比误差）
-```
-
-- **零依赖**：不引入 OpenCV，支持
-  - `.bmp`：未压缩（BI_RGB）8 / 24 / 32 bit，bottom-up 自动翻转成 top-down，
-    彩色按 PIL `convert("L")` 的权重（0.299 / 0.587 / 0.114）转灰度，与训练侧一致
-  - `.raw` / `.bin`：原始 8-bit 灰度读数，row-major，文件大小必须等于 `H*W` 字节
-  - `.pgm`：二进制 P5 且 `maxval <= 255`
-- 尺寸必须等于 engine 输入尺寸（256×256），不符的样本打印原因后**跳过**，不做隐式 resize
-- 只有 `IFimg` / `DFimg` 索引齐全的才成对推理；`--max N` 只跑前 N 对
-- 输出含 NaN/Inf 的样本会告警；`--print` 打印每个样本的斜率与逐样本 RMSE
-
-jpg / png 先转成 raw：
-
-```python
-import glob, os, sys
-from PIL import Image
-
-for p in glob.glob(os.path.join(sys.argv[1], "*img*.jpg")):
-    with open(os.path.splitext(p)[0] + ".raw", "wb") as f:
-        f.write(Image.open(p).convert("L").tobytes())
+>>> input 256x256, output 296
+idx 1  slope[0]=(-0.07249, -2.10458)  slope[last]=(-0.44470, -1.82657)
+idx 2  slope[0]=(-0.23865, -2.17792)  slope[last]=(-0.22036, -1.61504)
 ```
 
 ## 接口约定
@@ -148,7 +130,7 @@ for p in glob.glob(os.path.join(sys.argv[1], "*img*.jpg")):
 | 依赖路径 | 写死 `D:/AIforAO/...` | `-D` / 环境变量 / 自动探测 |
 | OpenCV | include 路径 | 不需要（接口收 `unsigned char` 指针，不读图） |
 | 资源释放 | `runtime` 未释放 | 析构里释放 `runtime`、显存、流 |
-| `api_tst` | `system("pause")`、随机数 | 命令行参数 + 预热 + mean/median/p99 延迟统计 |
+| `api_tst` | `system("pause")`、随机数 | 读 8-bit 灰度 BMP 真实数据 + 打印斜率（尽量短，无 OpenCV / `std::filesystem`） |
 
 ## 常见问题
 

@@ -37,7 +37,7 @@ AIAO/
 │   ├── model_api.h             纯 C 接口
 │   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（固定 TensorRT 8.6.1 API）
 │   ├── model_dll.cpp           DLL / SO 导出实现
-│   ├── api_tst.cpp             示例 + 延迟统计
+│   ├── api_tst.cpp             真实数据验证（BMP → 推理 → 打印斜率）
 │   ├── build_engine.py         pth → ONNX → engine（sm_75 / FP16 / 数值校验）
 │   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
