@@ -7,6 +7,8 @@
 """
 from .hartmann import (HartmannDataset, HartmannSimDataset, get_indices_from_dir,
                        load_slope_labels, split_dataset as split_hartmann_dataset)
+from .shack import ShackCachedDataset, ShackRealDataset, ShackSimDataset
+from .shack_sim import ShackSimConfig, simulate_sample
 from .simulate import (TurbulencePhaseScreen, compute_slope_labels,
                        make_simulated_dataset)
 from .zernike import (Log1pTransform, ZernikeDataset,
@@ -19,9 +21,9 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
     """按任务与数据来源构建 DataLoader。
 
     Args:
-        task:        "hartmann" | "zernike"
-        data:        "real"（读 data_dir）| "sim"（仿真生成，仅 hartmann 支持）
-        data_dir:    实测数据目录
+        task:        "hartmann" | "zernike" | "shack"
+        data:        "real"（读 data_dir）| "sim"（在线仿真）| "cache"（落盘仿真，仅 shack）
+        data_dir:    实测数据目录 / shack 落盘目录
         batch_size:  批大小
         num_workers: DataLoader 进程数
         seed:        仿真随机种子
@@ -31,7 +33,9 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
         train_loader, val_loader, test_loader, meta
     """
     import torch
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, Subset
+
+    from models.hartmann_geometry import build_subap_pixel_layout
 
     if task == "hartmann":
         if data == "sim":
@@ -77,8 +81,63 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
                                   num_modes=num_modes, use_log_preprocess=use_log)
         sets = [mk(tr), mk(va), mk(te)]
         meta = dict(num_modes=num_modes, prefixes=prefixes, simulated=False)
+    elif task == "shack":
+        # 哈特曼整幅图恢复：输入图 → 干净完整图
+        from dataclasses import fields
+
+        from .shack import ShackCachedDataset, ShackRealDataset, ShackSimDataset
+        from .shack_sim import ShackSimConfig
+
+        image_size = kwargs.get("image_size", 256)
+        if data == "real":
+            if not data_dir:
+                raise ValueError("data='real' 需要提供 data_dir")
+            ds = ShackRealDataset(data_dir, kwargs.get("img_scale", 65535.0), image_size)
+            loaders = [DataLoader(ds, batch_size=batch_size, shuffle=False,
+                                  num_workers=num_workers, pin_memory=True)] * 3
+            return (*loaders, dict(num_subap=kwargs.get("num_subap", 148),
+                                   cell_px=kwargs.get("cell_px", 16),
+                                   image_size=image_size, simulated=False))
+        if data == "cache":
+            if not data_dir:
+                raise ValueError("data='cache' 需要提供 data_dir（落盘目录）")
+            ds = ShackCachedDataset(data_dir)
+            n_val = kwargs.get("n_val") or max(1, len(ds) // 10)
+            idx = list(range(len(ds)))
+
+            def _open(d):
+                sub = ShackCachedDataset(d)
+                return Subset(sub, range(len(sub)))
+
+            # 同一落盘目录：末尾 n_val 个样本作验证 / 测试；也可用 val_dir / test_dir 单独指定
+            sets = [Subset(ds, idx[:-n_val]),
+                    _open(kwargs["val_dir"]) if kwargs.get("val_dir") else Subset(ds, idx[-n_val:]),
+                    _open(kwargs["test_dir"]) if kwargs.get("test_dir") else Subset(ds, idx[-n_val:])]
+        else:
+            n_train = kwargs.pop("n_train", 1000)
+            n_val = kwargs.pop("n_val", 120)
+            n_test = kwargs.pop("n_test", 120)
+            names = {f.name for f in fields(ShackSimConfig)}
+            cfg = ShackSimConfig(**{k: v for k, v in kwargs.items() if k in names})
+            # train / val / test 用不同种子，互不重叠
+            sets = [ShackSimDataset(n_train, seed, cfg),
+                    ShackSimDataset(n_val, seed + 77, cfg),
+                    ShackSimDataset(n_test, seed + 99, cfg)]
+        layout = build_subap_pixel_layout(kwargs.get("num_subap", 148),
+                                         kwargs.get("cell_px", 16), image_size)
+        meta = dict(num_subap=layout["num_subap"], cell_px=layout["cell_px"],
+                    image_size=image_size, simulated=True, layout=layout)
+        loaders = [
+            DataLoader(sets[0], batch_size=batch_size, shuffle=True,
+                       num_workers=num_workers, pin_memory=True, drop_last=False),
+            DataLoader(sets[1], batch_size=batch_size, shuffle=False,
+                       num_workers=num_workers, pin_memory=True),
+            DataLoader(sets[2], batch_size=batch_size, shuffle=False,
+                       num_workers=num_workers, pin_memory=True),
+        ]
+        return (*loaders, meta)
     else:
-        raise ValueError(f"未知任务 '{task}'，可选: hartmann | zernike")
+        raise ValueError(f"未知任务 '{task}'，可选: hartmann | zernike | shack")
 
     loaders = [
         DataLoader(sets[0], batch_size=batch_size, shuffle=True,
@@ -96,5 +155,7 @@ __all__ = [
     "ZernikeDataset", "Log1pTransform",
     "load_zernike_coeffs", "split_zernike_dataset", "split_hartmann_dataset",
     "TurbulencePhaseScreen", "make_simulated_dataset", "compute_slope_labels",
+    "ShackSimDataset", "ShackCachedDataset", "ShackRealDataset",
+    "ShackSimConfig", "simulate_sample",
     "build_dataloaders",
 ]
