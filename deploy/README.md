@@ -111,7 +111,10 @@ idx 2  slope[0]=(-0.23865, -2.17792)  slope[last]=(-0.22036, -1.61504)
 
 - `img_if` / `img_podf`：两幅 PSF 的**原始读数**，row-major，各 `H*W` 个 `unsigned char`（8-bit）
 - 尺寸必须是 engine 的输入尺寸（256×256）；相机输出其他尺寸时调用方先 resize
-- **预处理只有 `x = raw / 255`**，与训练侧 `datasets/hartmann.py` 的 `img_scale` 一致
+- **预处理：`x = raw / 255` + 光斑质心归中**（`NORMALIZE_CENTER`，两幅图各自独立归中），
+  与训练侧 `datasets/hartmann.py` 的 `img_scale` / `center` / `center_thr` 一致。
+  归中在 CPU 上完成（纯 STL，无 OpenCV），亚像素双线性重采样，与训练侧逐式对应；
+  平移后被推出画面的源像素丢弃、腾出的区域填 0
 
 输出：
 
@@ -123,8 +126,8 @@ idx 2  slope[0]=(-0.23865, -2.17792)  slope[last]=(-0.22036, -1.61504)
 | 项 | AO-model-inference-api | 本目录 |
 |---|---|---|
 | 输出长度 | 35（Zernike 系数） | **296**（148×2 斜率），由 engine 读出，代码不写死 |
-| 预处理 | `/255` + `log1p` | **只 `/255`**，`log1p` 关闭（网络训练时不做压缩） |
-| 预处理常量 | `NORMALIZE` / `USE_LOG_PREPROCESS` 两个 bool | `NORMALIZE_DIVISOR`（float，8-bit 输入固定 255）+ `USE_LOG_PREPROCESS` |
+| 预处理 | `/255` + `log1p` | **只 `/255` + 质心归中**，`log1p` 关闭（网络训练时不做压缩） |
+| 预处理常量 | `NORMALIZE` / `USE_LOG_PREPROCESS` 两个 bool | `NORMALIZE_DIVISOR`（float，8-bit 输入固定 255）、`NORMALIZE_CENTER`（bool）、`CENTER_THR_RATIO`（float） |
 | 显卡架构 | **75**（Quadro RTX 4000 Turing） | **75**（Quadro RTX 4000 Turing） |
 | TensorRT | TensorRT 8.6.1 API（`getBindingIndex` / `enqueueV2`） | 固定 TensorRT 8.6.1，不支持 10.x API |
 | 依赖路径 | 写死 `D:/AIforAO/...` | `-D` / 环境变量 / 自动探测 |
@@ -140,4 +143,5 @@ idx 2  slope[0]=(-0.23865, -2.17792)  slope[last]=(-0.22036, -1.61504)
 说明 ONNX 不是用 `deploy/build_engine.py --weights` 导出的。
 
 **预测值全错或量级离谱**：预处理不一致。确认 `NORMALIZE_DIVISOR`
-等于训练时的 `--img_scale`（接口输入是 8-bit `unsigned char`，两者都是 255）。
+等于训练时的 `--img_scale`（接口输入是 8-bit `unsigned char`，两者都是 255），
+且 `NORMALIZE_CENTER` 与训练时的 `--no_center` 状态一致、`CENTER_THR_RATIO` 与 `--center_thr` 一致。

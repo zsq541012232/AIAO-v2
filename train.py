@@ -68,6 +68,12 @@ def parse_args():
                    help="实测图像读数缩放系数（x = raw / img_scale）；"
                         "必须与部署端 deploy/tensorrt_infer.cpp 的 "
                         "NORMALIZE_DIVISOR 一致。传 0 表示不缩放")
+    p.add_argument("--no_center", action="store_true",
+                   help="关闭实测数据的光斑质心归中预处理（默认开启）；"
+                        "必须与部署端 NORMALIZE_CENTER 一致")
+    p.add_argument("--center_thr", type=float, default=0.05,
+                   help="归中阈值比例（默认 0.05）；"
+                        "必须与部署端 CENTER_THR_RATIO 一致")
     p.add_argument("--extent", type=float, default=4.8)
     p.add_argument("--noise", type=float, default=0.002)
     p.add_argument("--defocus", type=float, default=4.0)
@@ -97,7 +103,8 @@ def build_task(args):
                           in_channels=len(prefixes))
         kw = dict(extent=args.extent, noise_std=args.noise, defocus=args.defocus,
                   wavefront_rms_waves=args.wavefront, shift=not args.no_shift,
-                  img_scale=args.img_scale)
+                  img_scale=args.img_scale, center=not args.no_center,
+                  center_thr=args.center_thr)
         loaders = build_dataloaders(
             "hartmann", data=args.data, data_dir=args.data_dir,
             batch_size=args.batch_size, num_workers=args.num_workers,

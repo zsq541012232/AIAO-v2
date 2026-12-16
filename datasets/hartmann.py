@@ -15,6 +15,13 @@
 压缩变换**，与部署端 `deploy/tensorrt_infer.cpp` 的 `NORMALIZE_DIVISOR` 保持一致。
 仿真数据（datasets/simulate.py）峰值归一化到 1.0，值域同在 [0, 1]，
 因此仿真与实测可以混用训练。`img_scale=0` 表示不缩放（直接用原始读数）。
+
+实测数据默认开启**光斑质心归中**（`center_psf`）：先求阈值化强度加权质心，再把整幅图
+亚像素平移到图像中心。目的是消除每天不同的光斑位置漂移——网络输出头是位置锚定的
+（固定圆形光瞳掩膜 + `grid_sample` 固定 148 点），几十像素的漂移属于采样点与真实子孔径
+错配，靠数据增强学不出不变性。部署端 `deploy/tensorrt_infer.cpp` 的 `preprocess()` 必须
+使用同一套算法与阈值（`NORMALIZE_CENTER` / `CENTER_THR_RATIO`），否则训练与推理的输入
+分布不一致。标签中的 tilt 已闭环时，归中不损失任何信息。
 """
 import glob
 import os
@@ -44,6 +51,62 @@ def _read_gray_float(path, img_scale=255.0):
     if img_scale:
         a = a / np.float32(img_scale)
     return a
+
+
+def centroid_xy(img, thr_ratio=0.05):
+    """阈值化强度加权质心，返回像素坐标 (cx, cy)。
+
+    阈值取 `thr_ratio * max`，低于阈值的像素权重为 0，避免噪声与背景把质心拉偏。
+    行、列分别求和，省掉整图逐元素乘法。
+
+    Args:
+        img:       [H, W] float32 强度图
+        thr_ratio: 阈值比例（默认 0.05，须与部署端 CENTER_THR_RATIO 一致）
+    """
+    h, w = img.shape
+    thr = float(img.max()) * thr_ratio
+    wt = np.clip(img - thr, 0.0, None)
+    cols, rows = wt.sum(0), wt.sum(1)
+    s = float(cols.sum())
+    if s <= 1e-12:
+        return (w - 1) / 2.0, (h - 1) / 2.0          # 全图低于阈值：视为已居中
+    cx = float((cols * np.arange(w, dtype=np.float64)).sum() / s)
+    cy = float((rows * np.arange(h, dtype=np.float64)).sum() / s)
+    return cx, cy
+
+
+def _bilinear_tap(img, y, x, wy, wx):
+    """双线性四抽头之一：越界抽头贡献 0（等价 BORDER_CONSTANT / borderValue=0）。"""
+    h, w = img.shape
+    ok = ((y >= 0) & (y < h))[:, None] & ((x >= 0) & (x < w))[None, :]
+    v = img[np.clip(y, 0, h - 1)][:, np.clip(x, 0, w - 1)]
+    return np.where(ok, v * (wy[:, None] * wx[None, :]), 0.0)
+
+
+def center_psf(img, thr_ratio=0.05):
+    """把光斑质心平移到图像中心，返回 [H, W] float32。
+
+    目标中心取 ((W-1)/2, (H-1)/2)，与网络 `grid_sample(align_corners=True)` 的坐标 0
+    对应同一像素。位移为亚像素双线性重采样：目标像素 (x, y) 取源坐标 (x-dx, y-dy)，
+    越界抽头按 0 处理，因此被推出画面的源像素直接丢弃、腾出的区域填 0。
+
+    与部署端 `deploy/tensorrt_infer.cpp` 的实现逐式对应（同一阈值、同一中心约定、
+    同一双线性公式与边界规则），不要单方面修改其中一侧。
+    """
+    h, w = img.shape
+    cx, cy = centroid_xy(img, thr_ratio)
+    dx, dy = (w - 1) / 2.0 - cx, (h - 1) / 2.0 - cy
+    sx = np.arange(w, dtype=np.float64) - dx
+    sy = np.arange(h, dtype=np.float64) - dy
+    x0 = np.floor(sx).astype(np.int64)
+    y0 = np.floor(sy).astype(np.int64)
+    ax = (sx - x0).astype(np.float32)
+    ay = (sy - y0).astype(np.float32)
+    out = (_bilinear_tap(img, y0,     x0,     1 - ay, 1 - ax)
+           + _bilinear_tap(img, y0,     x0 + 1, 1 - ay, ax)
+           + _bilinear_tap(img, y0 + 1, x0,     ay,     1 - ax)
+           + _bilinear_tap(img, y0 + 1, x0 + 1, ay,     ax))
+    return out.astype(np.float32)
 
 
 def load_slope_labels(filepath, num_subap=148):
@@ -87,16 +150,22 @@ class HartmannDataset(Dataset):
         image_size:  若不为 None，则 resize 到该尺寸
         img_scale:   读数缩放系数（默认 255，使值域落在 [0,1] 与仿真一致；
                      传 0 表示不缩放）。必须与部署端 NORMALIZE_DIVISOR 相同。
+        center:      是否做光斑质心归中（默认 True）。必须与部署端
+                     NORMALIZE_CENTER 相同。
+        center_thr:  归中阈值比例（默认 0.05）。必须与部署端 CENTER_THR_RATIO 相同。
     """
 
     def __init__(self, data_dir, indices, prefixes=("IFimg", "DFimg"),
-                 num_subap=148, image_size=None, img_scale=255.0):
+                 num_subap=148, image_size=None, img_scale=255.0,
+                 center=True, center_thr=0.05):
         self.data_dir = data_dir
         self.indices = list(indices)
         self.prefixes = list(prefixes)
         self.num_subap = num_subap
         self.image_size = image_size
         self.img_scale = img_scale
+        self.center = center
+        self.center_thr = center_thr
 
     def __len__(self):
         return len(self.indices)
@@ -112,6 +181,10 @@ class HartmannDataset(Dataset):
                 img = np.asarray(
                     _I.fromarray(img).resize((self.image_size, self.image_size),
                                              _I.BILINEAR), dtype=np.float32)
+            if self.center:
+                # 在 resize 之后的最终像素网格上归中，与部署端的处理顺序一致；
+                # 每个通道（在焦 / 离焦）各自独立归中
+                img = center_psf(img, self.center_thr)
             chans.append(img)
         img_tensor = torch.from_numpy(np.stack(chans, axis=0))     # [C, H, W]
 

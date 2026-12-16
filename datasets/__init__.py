@@ -5,7 +5,8 @@
     from datasets import build_dataloaders
     train_loader, val_loader, test_loader, meta = build_dataloaders(task="hartmann", ...)
 """
-from .hartmann import (HartmannDataset, HartmannSimDataset, get_indices_from_dir,
+from .hartmann import (HartmannDataset, HartmannSimDataset, center_psf,
+                       centroid_xy, get_indices_from_dir,
                        load_slope_labels, split_dataset as split_hartmann_dataset)
 from .shack import ShackCachedDataset, ShackRealDataset, ShackSimDataset
 from .shack_sim import ShackSimConfig, simulate_sample
@@ -62,13 +63,16 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
             prefixes = kwargs.get("prefixes", ("IFimg", "DFimg"))
             image_size = kwargs.get("image_size")
             img_scale = kwargs.get("img_scale", 255.0)
+            center = kwargs.get("center", True)
+            center_thr = kwargs.get("center_thr", 0.05)
             tr, va, te = split_hartmann_dataset(data_dir)
             def mk(idx):
                 return HartmannDataset(data_dir, idx, prefixes, num_subap,
-                                        image_size, img_scale)
+                                        image_size, img_scale, center, center_thr)
             sets = [mk(tr), mk(va), mk(te)]
             meta = dict(num_subap=num_subap, prefixes=prefixes,
-                        img_scale=img_scale, simulated=False)
+                        img_scale=img_scale, center=center,
+                        center_thr=center_thr, simulated=False)
     elif task == "zernike":
         if not data_dir:
             raise ValueError("zernike 任务需要提供 data_dir")
@@ -152,6 +156,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
 
 __all__ = [
     "HartmannDataset", "HartmannSimDataset", "load_slope_labels",
+    "center_psf", "centroid_xy",
     "ZernikeDataset", "Log1pTransform",
     "load_zernike_coeffs", "split_zernike_dataset", "split_hartmann_dataset",
     "TurbulencePhaseScreen", "make_simulated_dataset", "compute_slope_labels",

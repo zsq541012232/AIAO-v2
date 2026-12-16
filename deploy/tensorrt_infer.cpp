@@ -1,11 +1,12 @@
 #include "tensorrt_infer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
 
 // ===========================================================================
-// 预处理约定 —— 必须与训练侧 datasets/hartmann.py 的 img_scale 一致
+// 预处理约定 —— 必须与训练侧 datasets/hartmann.py 保持一致
 //
 //   训练侧：x = raw / img_scale            （默认 img_scale = 255）
 //   部署侧：x = raw / NORMALIZE_DIVISOR    （默认 255）
@@ -13,8 +14,17 @@
 // 哈特曼网络内部不做任何预处理（见 models/hartmann.py），所以这两处必须相同，
 // 否则训练与部署的输入量级不一致，预测会完全失效。
 // 接口输入固定为 8-bit（unsigned char），所以这里固定 255。
+//
+// 质心归中（训练侧 datasets/hartmann.py 的 center_psf）：
+//   1. 阈值化强度加权质心，阈值 = CENTER_THR_RATIO * max
+//   2. 整幅图亚像素平移到图像中心 ((W-1)/2, (H-1)/2)，双线性重采样，
+//      越界抽头贡献 0（被推出画面的源像素丢弃，腾出的区域填 0）
+//   3. 在焦 / 离焦两个通道各自独立归中
+// 两端逐式对应，不要单方面修改其中一侧。
 // ===========================================================================
 const float NORMALIZE_DIVISOR = 255.0f;   // 0 表示不缩放
+const bool  NORMALIZE_CENTER  = true;     // false 表示不做质心归中
+const float CENTER_THR_RATIO  = 0.05f;    // 归中阈值比例
 // ===========================================================================
 
 TensorRTInfer::TensorRTInfer() {}
@@ -34,6 +44,32 @@ long long volume(const nvinfer1::Dims& d) {
     long long v = 1;
     for (int i = 0; i < d.nbDims; ++i) v *= d.d[i];
     return v;
+}
+
+// 阈值化强度加权质心 → 把光斑移到中心所需的位移 (dx, dy)。
+// 与训练侧 datasets/hartmann.py 的 centroid_xy 逐式对应。
+void centroid_shift(const unsigned char* img, int h, int w,
+                    float* dx, float* dy) {
+    unsigned char vmax = 0;
+    for (int i = 0; i < h * w; ++i) vmax = std::max(vmax, img[i]);
+    const float thr = vmax * CENTER_THR_RATIO;
+    double s = 0.0, sx = 0.0, sy = 0.0;
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* row = img + y * w;
+        double rs = 0.0, rx = 0.0;
+        for (int x = 0; x < w; ++x) {
+            const float v = row[x] - thr;
+            if (v > 0.0f) { rs += v; rx += static_cast<double>(v) * x; }
+        }
+        s += rs;
+        sx += rx;
+        sy += rs * y;
+    }
+    // 全图低于阈值时视为已居中（与训练侧一致）
+    const float cx = s > 1e-12 ? static_cast<float>(sx / s) : (w - 1) * 0.5f;
+    const float cy = s > 1e-12 ? static_cast<float>(sy / s) : (h - 1) * 0.5f;
+    *dx = (w - 1) * 0.5f - cx;
+    *dy = (h - 1) * 0.5f - cy;
 }
 }  // namespace
 
@@ -120,18 +156,55 @@ input_idx_ = engine_->getBindingIndex("input");
 void TensorRTInfer::preprocess(const unsigned char* img_if,
                                const unsigned char* img_podf,
                                float* input_buffer) {
-    const int plane_sz = input_h_ * input_w_;
-    float* ch0 = input_buffer;
-    float* ch1 = input_buffer + plane_sz;
-    for (int i = 0; i < plane_sz; ++i) {
-        float v_if = static_cast<float>(img_if[i]);
-        float v_podf = static_cast<float>(img_podf[i]);
-        if (NORMALIZE_DIVISOR > 0.0f) {
-            v_if /= NORMALIZE_DIVISOR;
-            v_podf /= NORMALIZE_DIVISOR;
+    const int h = input_h_, w = input_w_, plane_sz = h * w;
+    const unsigned char* src[2] = {img_if, img_podf};
+    const float inv = NORMALIZE_DIVISOR > 0.0f ? 1.0f / NORMALIZE_DIVISOR : 1.0f;
+
+    if (!NORMALIZE_CENTER) {
+        for (int c = 0; c < 2; ++c) {
+            float* dst = input_buffer + c * plane_sz;
+            const unsigned char* s = src[c];
+            for (int i = 0; i < plane_sz; ++i) dst[i] = s[i] * inv;
         }
-        ch0[i] = v_if;
-        ch1[i] = v_podf;
+        return;
+    }
+
+    // 列方向的源坐标与插值权重只与 x 有关，先算好，内层循环只查表
+    std::vector<int> x0(w);
+    std::vector<float> ax(w);
+    for (int c = 0; c < 2; ++c) {
+        float dx, dy;
+        centroid_shift(src[c], h, w, &dx, &dy);
+        for (int x = 0; x < w; ++x) {
+            const float sx = x - dx;
+            x0[x] = static_cast<int>(std::floor(sx));
+            ax[x] = sx - x0[x];
+        }
+        float* dst = input_buffer + c * plane_sz;
+        for (int y = 0; y < h; ++y) {
+            const float sy = y - dy;
+            const int y0 = static_cast<int>(std::floor(sy));
+            const float ay = sy - y0;
+            const bool y0ok = y0 >= 0 && y0 < h;
+            const bool y1ok = y0 + 1 >= 0 && y0 + 1 < h;
+            const unsigned char* r0 = src[c] + (y0ok ? y0 : 0) * w;
+            const unsigned char* r1 = src[c] + (y1ok ? y0 + 1 : 0) * w;
+            for (int x = 0; x < w; ++x) {
+                const int xi = x0[x];
+                const bool x0ok = xi >= 0 && xi < w;
+                const bool x1ok = xi + 1 >= 0 && xi + 1 < w;
+                float acc = 0.0f;                       // 越界抽头贡献 0
+                if (y0ok) {
+                    if (x0ok) acc += (1.0f - ax[x]) * (1.0f - ay) * r0[xi];
+                    if (x1ok) acc += ax[x] * (1.0f - ay) * r0[xi + 1];
+                }
+                if (y1ok) {
+                    if (x0ok) acc += (1.0f - ax[x]) * ay * r1[xi];
+                    if (x1ok) acc += ax[x] * ay * r1[xi + 1];
+                }
+                dst[y * w + x] = acc * inv;             // 重采样与归一化融合
+            }
+        }
     }
 }
 
