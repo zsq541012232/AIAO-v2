@@ -190,6 +190,9 @@ PSF 对 [B,2,256,256]
 仿真数据（`--data sim`）同样归中：`make_simulated_dataset(center=True, center_thr=0.05)`
 在加噪后调用同一个 `center_psf`，顺序与实测一致（读图后归中，噪声已在图里），
 训练 / 测试脚本的 `--no_center` / `--center_thr` 对 sim 与 real 同时生效。
+仿真波前**不含 tilt（n=1）**：`datasets/simulate.py` 在 Kolmogorov 权重归一化后把 n=1
+置零，输入 PSF 与斜率标签都不含倾斜（其余模态幅度不变），随机平移只模拟机械漂移——
+这样无论归中与否，输入与标签的口径都一致。
 
 ---
 

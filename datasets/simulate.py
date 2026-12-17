@@ -55,11 +55,16 @@ def _zernike_modes(n_max, rho, theta):
 class TurbulencePhaseScreen:
     """Kolmogorov 湍流相位屏生成器。
 
+    生成的波前**不含 tilt（n=1）**：tilt 在输入里只表现为光斑整体位移、在标签里表现为
+    全体子孔径的公共斜率，无论是否做质心归中都不可观测，因此输入 PSF 与斜率标签都不含
+    倾斜；光斑的位置漂移由 `make_simulated_dataset` 的 `shift` 单独模拟。
+
     Args:
         image_size:          图像边长（像素）
         extent:              视场半宽（光瞳半径归一化为 1）
         n_max:               Zernike 最高径向阶
-        wavefront_rms_waves: 入射波前 RMS（波长为单位）
+        wavefront_rms_waves: 入射波前 RMS（波长为单位）；tilt 不参与，实际 RMS 为
+                             去掉 tilt 分量后的部分
         seed:                随机种子
     """
 
@@ -84,6 +89,8 @@ class TurbulencePhaseScreen:
         self._w = (self._n + 1.0) ** (-11.0 / 6.0)
         self._w[0] = 0.0                       # piston 不影响 PSF
         self._w /= np.sqrt((self._w ** 2).sum())
+        # tilt 不参与：归一化之后置零，其余模态的幅度与随机序列都不变
+        self._w[self._n == 1] = 0.0
 
     def sample(self, d_over_r0=3.0):
         """采样一个相位屏。
@@ -175,6 +182,8 @@ def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
 
     在焦图与离焦图**各自独立**地整体平移到视场内随机位置（模拟真实采集时光斑
     不在中心），标签不变——斜率是波前的属性，与光斑落在探测器哪里无关。
+    波前不含 tilt（见 `TurbulencePhaseScreen`），因此这里的平移纯属机械漂移，
+    图像里不携带任何倾斜信息。
 
     随后按与实测相同的流程做**光斑质心归中**（`center=True`，阈值 `center_thr`，
     直接复用 `datasets.hartmann.center_psf`，顺序为 加噪 → 归中，与实测读图后归中
