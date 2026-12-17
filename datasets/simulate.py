@@ -15,6 +15,7 @@ import torch
 
 from models.hartmann_geometry import (build_circular_subap_coords,
                                       grid_spacing_from_coords)
+from .hartmann import center_psf
 
 
 # ===========================================================================
@@ -169,11 +170,20 @@ def _shift(img, dy, dx):
 
 def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
                            defocus=4.0, noise_std=0.002, wavefront_rms_waves=0.4,
-                           shift=True, num_subap=148):
+                           shift=True, center=True, center_thr=0.05, num_subap=148):
     """生成仿真数据集。
 
     在焦图与离焦图**各自独立**地整体平移到视场内随机位置（模拟真实采集时光斑
     不在中心），标签不变——斜率是波前的属性，与光斑落在探测器哪里无关。
+
+    随后按与实测相同的流程做**光斑质心归中**（`center=True`，阈值 `center_thr`，
+    直接复用 `datasets.hartmann.center_psf`，顺序为 加噪 → 归中，与实测读图后归中
+    一致）。这样仿真与实测的输入分布一致：都是"带噪声、已归中"的 PSF 对。
+
+    Args:
+        shift:      是否随机平移（模拟每天不同的光斑位置漂移）
+        center:     是否做质心归中（默认 True，与实测一致）
+        center_thr: 归中阈值比例（须与实测/部署端一致）
 
     Returns:
         images: [N, 2, H, W] float32 原始强度图
@@ -206,14 +216,20 @@ def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
             dy1, dx1 = rng.integers(-lim, lim + 1, 2)
             dy2, dx2 = rng.integers(-lim, lim + 1, 2)      # 与在焦独立
             I1, I2 = _shift(I1, dy1, dx1), _shift(I2, dy2, dx2)
-        imgs.append(np.stack([_to_image(I1, rng, noise_std),
-                              _to_image(I2, rng, noise_std)]))
+        I1 = _to_image(I1, rng, noise_std)
+        I2 = _to_image(I2, rng, noise_std)
+        if center:
+            # 与实测一致：加噪之后再归中（实测是读图后直接归中，噪声已在图里）
+            I1 = center_psf(I1, center_thr)
+            I2 = center_psf(I2, center_thr)
+        imgs.append(np.stack([I1, I2]))
         labs.append(compute_slope_labels(gx, gy, coords, sim.X, sim.Y, sub_radius))
         coefs.append(a)
 
     meta = dict(coords=coords, sub_radius=sub_radius, extent=extent,
                 image_size=image_size, shift_limit=lim, noise_std=noise_std,
-                shift=shift, num_subap=num_subap, mode_names=sim.names,
+                shift=shift, center=center, center_thr=center_thr,
+                num_subap=num_subap, mode_names=sim.names,
                 simulated=True)
     return (torch.from_numpy(np.stack(imgs)),
             torch.from_numpy(np.stack(labs)).reshape(n, -1),

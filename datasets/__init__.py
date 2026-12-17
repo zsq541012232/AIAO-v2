@@ -46,7 +46,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
             sim_kw = {k: v for k, v in kwargs.items()
                       if k in ("image_size", "extent", "d_over_r0", "defocus",
                                "noise_std", "wavefront_rms_waves", "shift",
-                               "num_subap")}
+                               "center", "center_thr", "num_subap")}
             Xtr, Ytr, _, meta = make_simulated_dataset(n_train, seed=seed, **sim_kw)
             Xva, Yva, coefs_va, _ = make_simulated_dataset(n_val, seed=seed + 77, **sim_kw)
             Xte, Yte, coefs_te, _ = make_simulated_dataset(n_test, seed=seed + 99, **sim_kw)

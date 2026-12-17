@@ -187,7 +187,9 @@ PSF 对 [B,2,256,256]
 实现见 `datasets/hartmann.py` 的 `centroid_xy` / `center_psf` 与
 `deploy/tensorrt_infer.cpp` 的 `preprocess()`，**两端逐式对应，不要单方面改一侧**。
 部署端为纯 CPU、纯 STL（无 OpenCV），重采样与 `/255` 融合在同一个循环里。
-仿真数据（`--data sim`）暂不归中。
+仿真数据（`--data sim`）同样归中：`make_simulated_dataset(center=True, center_thr=0.05)`
+在加噪后调用同一个 `center_psf`，顺序与实测一致（读图后归中，噪声已在图里），
+训练 / 测试脚本的 `--no_center` / `--center_thr` 对 sim 与 real 同时生效。
 
 ---
 
