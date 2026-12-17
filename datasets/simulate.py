@@ -120,6 +120,9 @@ class TurbulencePhaseScreen:
 def _psf_from_phase(phi, pupil, extra_phase=None, pad=2):
     """由相位屏计算 PSF 强度图（归一化到峰值 1）。
 
+    输出尺寸与输入相位屏一致（[H, W]）：`pad` 倍过采样只用于避免混叠，随后按
+    `pad×pad` 平均回 [H, W]，对应相机像素积分，因此与实测图像同为 256×256。
+
     Args:
         phi:          相位 [H, W]（rad）
         pupil:        光瞳掩膜 [H, W]
@@ -131,6 +134,8 @@ def _psf_from_phase(phi, pupil, extra_phase=None, pad=2):
     N = field.shape[0]
     F = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(field), s=(N * pad, N * pad)))
     I = np.abs(F) ** 2
+    if pad > 1:
+        I = I.reshape(N, pad, N, pad).mean(axis=(1, 3))     # 像素积分 → [N, N]
     I /= I.max() + 1e-12
     return I.astype(np.float32)
 
