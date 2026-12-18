@@ -99,7 +99,7 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     if (!context_) return false;
 
     // 3. 定位 input / output 两个 binding
-input_idx_ = engine_->getBindingIndex("input");
+    input_idx_ = engine_->getBindingIndex("input");
     output_idx_ = engine_->getBindingIndex("output");
     if (input_idx_ < 0 || output_idx_ < 0) {
         printf("[TensorRT] binding name not found! engine 需含 input / output 两个张量\\n");
