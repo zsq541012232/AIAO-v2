@@ -223,7 +223,7 @@ bool TensorRTInfer::infer(const unsigned char* img_if,
         return false;
 
     // 3. 推理
-void* bindings[2] = {nullptr, nullptr};
+    void* bindings[2] = {nullptr, nullptr};
     bindings[input_idx_] = d_input_;
     bindings[output_idx_] = d_output_;
     if (!context_->enqueueV2(bindings, stream_, nullptr)) return false;
