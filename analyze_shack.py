@@ -1,109 +1,85 @@
 # -*- coding: utf-8 -*-
-"""哈特曼去噪补全 & PSF→斜率链路的深度可视化与统一波前反演分析脚本。
+"""Shack-Hartmann 子孔径阵列图像去噪补全（`--task shack`）专属实验分析脚本。
 
-与 `test.py` 的分工（避免功能重复）：
-- `test.py`：面向**测试集批量指标统计**（自动复现 `split_indices`、均值/标准差、CSV/JSON、
-  常规诊断图与无标签批量结果落盘），绘图统一调用 `metrics/viz.py`。
-- `analyze_shack.py`：面向**论文/报告级单帧与少帧展示图**与**跨模型波前反演对比**：
-  1) 自动挑选代表性样本，输出全幅「补全前 / 补全后 / 目标参考」大图与缺失格局部放大图
-     （含光强剖面曲线和子孔径光通量柱状图）；真实无标签帧同样适用（自动两列模式）。
-  2) 若同时提供 `--psf_weights`（PSF→子孔径斜率模型 `HartmannFFNet` 权重），在同一批湍流相位屏上
-     同时跑「PSF→斜率网络」与「哈特曼图 → Shack 去噪补全 → COG 斜率」两条链路，把两组斜率投影到
-     **同一个 `ZernikeSlopeBasis`** 上反演 Zernike 系数与二维波前分布（单位 λ），做同尺对比。
+任务边界（与 PSF→斜率任务严格分开）：
+- 本任务输入是**存在噪声、强闪烁与部分子孔径缺失/暗格的哈特曼整幅图像**，网络 `ShackRestoreNet`
+  输出复原后的干净完整哈特曼图像。
+- 本脚本**只加载 Shack 复原模型**，只在本任务内部比较「原始输入基线 vs 网络复原图」相对
+  「本任务干净目标参考图」的差异，**不加载 PSF→斜率模型，也不做跨任务链路对比**。
+- PSF→斜率任务（`HartmannFFNet`）请使用独立的 `analyze_hartmann.py`。
+
+公共模块复用：
+- 工程辅助（权重读取、批量推理、参数解析、代表样本挑选、JSON）：`analysis_common.py`
+- 指标与几何：`metrics/shack.py`（Shack 专属）、`metrics/wavefront.py`（Zernike 公共尺）
+- 所有绘图实现：`metrics/viz.py`（与 `test.py --task shack` 共用同一套公共图件）
 
 示例：
-    # 1) 只看去噪补全展示图（仿真自动挑代表帧）
-    python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_out
+    # 1) 仿真有真值：全幅对比 + 局部放大 + 整套统计分析图（指标分布/残差热力/斜率误差/Zernike）
+    python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_shack_out
 
-    # 2) 真实无标签相机帧的去噪前后大图 + 缺失区域放大（自动识别 8/16-bit）
+    # 2) 真实无标签帧：自动切两列大图 + 无标签统计分布与斜率矢量对比
     python analyze_shack.py --shack_weights weights/shack_best.pth \
-        --data real --data_dir path/to/frames --out_dir analysis_real
+        --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_shack_real
 
-    # 3) PSF→斜率 与 Shack 去噪→COG 同波前联合反演对比
+    # 3) 成对真实数据（输入目录 + 干净参考目录，按文件名排序一一对应）
     python analyze_shack.py --shack_weights weights/shack_best.pth \
-        --psf_weights weights/hartmann_best.pth --out_dir analysis_joint
+        --data real --data_dir raw_dir --target_dir clean_dir --out_dir analysis_shack_paired
 """
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import time
+from dataclasses import fields
 
 import numpy as np
 import torch
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
-from datasets.shack_sim import ShackSimConfig, simulate_sample, simulate_from_phase
-from datasets.simulate import TurbulencePhaseScreen, _psf_from_phase, _to_image
-from datasets.hartmann import center_psf
 from datasets import read_gray_scaled
-from metrics.shack import ShackGeometry
-from metrics.wavefront import ZernikeSlopeBasis, wavefront_errors_from_slopes
-from metrics.viz import (setup_cjk_font, scatter_true_vs_pred, summary_bar_chart,
-                         per_index_bar_plot, plot_shack_full_comparison,
-                         plot_shack_local_zoom, plot_wavefront_phase_and_residual,
-                         plot_slope_quiver_panels)
+from datasets.shack_sim import ShackSimConfig, simulate_sample
+from metrics.shack import ShackGeometry, shack_batch_stats, shack_unlabeled_stats
+from metrics.viz import (setup_cjk_font, plot_shack_full_comparison, plot_shack_local_zoom,
+                         plot_metric_boxstrip_grid, plot_slope_quiver_panels,
+                         shack_statistical_figures, PALETTE, tr)
 from models.shack import ShackRestoreNet
-from models.hartmann import HartmannFFNet
-from models.hartmann_geometry import build_circular_subap_coords
+
+from analysis_common import (parse_kv_overrides, parse_img_scale, load_checkpoint,
+                             infer_batches, pick_representatives, save_json)
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Shack 去噪补全展示图 + PSF/哈特曼统一波前反演对比")
-    p.add_argument("--shack_weights", type=str, required=True, help="ShackRestoreNet 权重 (.pth)")
-    p.add_argument("--psf_weights", type=str, default=None,
-                   help="可选：PSF→斜率模型 (HartmannFFNet) 权重；提供后启用同波前双链路波前反演对比")
-    p.add_argument("--out_dir", type=str, default="analysis_out", help="输出目录")
+    p = argparse.ArgumentParser(description="Shack-Hartmann 图像去噪补全任务专属实验分析与展示图生成")
+    p.add_argument("--shack_weights", "--weights", dest="shack_weights", type=str, required=True,
+                   help="ShackRestoreNet 权重 (.pth)")
+    p.add_argument("--out_dir", type=str, default="analysis_shack_out", help="输出目录")
     p.add_argument("--data", choices=["sim", "real"], default="sim",
-                   help="shack 展示图的数据来源：sim 仿真（有目标）/ real 真实无标签帧")
-    p.add_argument("--data_dir", type=str, default=None, help="data=real 时的图片目录")
-    p.add_argument("--img_scale", default="auto", help="real 图像缩放：auto / 数值字符串（如 255、65535、4095）")
-    p.add_argument("--num_pool", type=int, default=36, help="仿真候选池样本数（用于挑选代表帧）")
+                   help="数据来源：sim 在线仿真（有真值）/ real 真实帧（默认无标签，给 --target_dir 则有参考）")
+    p.add_argument("--data_dir", type=str, default=None, help="data=real 时的原始输入图片目录")
+    p.add_argument("--target_dir", type=str, default=None,
+                   help="可选：data=real 时的干净目标参考图目录（按文件名排序与输入目录一一对应）")
+    p.add_argument("--img_scale", default="auto", help="real 图像缩放：auto 或数值字符串（如 255、65535、4095）")
+    p.add_argument("--num_pool", type=int, default=48, help="统计候选池样本数（用于指标分布、误差统计与代表帧挑选）")
     p.add_argument("--num_show", type=int, default=3, help="全幅对比大图展示的行数")
     p.add_argument("--num_zoom", type=int, default=2, help="局部放大图的帧数")
     p.add_argument("--batch_size", type=int, default=8)
-    p.add_argument("--n_joint", type=int, default=16, help="联合波前反演对比采样的湍流相位屏帧数")
-    p.add_argument("--wavefront_rms", type=float, default=None,
-                   help="联合对比的入射波前非 tilt RMS（λ）；默认沿用 PSF 模型训练时的 --wavefront（0.4）")
+    p.add_argument("--image_size", type=int, default=None, help="默认按 checkpoint model_config 恢复")
+    p.add_argument("--cell_px", type=int, default=None, help="默认按 checkpoint model_config 恢复")
+    p.add_argument("--num_subap", type=int, default=None, help="默认按 checkpoint model_config 恢复")
+    p.add_argument("--outer_radius", type=float, default=None, help="默认按 checkpoint model_config 恢复")
     p.add_argument("--sim_set", action="append", default=[],
-                   help="覆盖 ShackSimConfig 参数，如 --sim_set dropout_prob=0.05（可重复）")
-    p.add_argument("--seed", type=int, default=300)
+                   help="覆盖 ShackSimConfig 仿真参数，如 --sim_set dropout_prob=0.05（可重复）")
+    p.add_argument("--seed", type=int, default=300, help="候选池随机种子")
     p.add_argument("--no_zh", action="store_true", help="强制使用英文图注（默认自动检测中文字体）")
+    p.add_argument("--dpi", type=int, default=160)
     return p.parse_args()
 
 
-def _parse_img_scale(v):
-    if v is None or v == "auto":
-        return "auto"
-    f = float(v)
-    return "auto" if f == 0 else f
-
-
-def _parse_overrides(pairs):
-    ov = {}
-    for kv in pairs or []:
-        if "=" not in kv:
-            raise ValueError(f"--sim_set 需要 key=value 格式，收到 {kv}")
-        k, v = kv.split("=", 1)
-        try:
-            ov[k.strip()] = json.loads(v)
-        except json.JSONDecodeError:
-            ov[k.strip()] = v
-    return ov
-
-
-def load_shack_model(ckpt_path, device):
-    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-    mcfg = dict(ck.get("model_config") or {}) if isinstance(ck, dict) else {}
-    sa = ck.get("args") or {} if isinstance(ck, dict) else {}
+def load_shack_model(ckpt_path, device, args):
+    ck, sd, mcfg, sa, meta = load_checkpoint(ckpt_path, device)
     cfg = dict(
-        num_subap=int(mcfg.get("num_subap") or sa.get("num_subap") or 148),
-        cell_px=int(mcfg.get("cell_px") or sa.get("cell_px") or 16),
-        image_size=int(mcfg.get("image_size") or sa.get("image_size") or 256),
-        outer_radius=float(mcfg.get("outer_radius") or sa.get("outer_radius") or 0.90),
+        num_subap=int(args.num_subap or mcfg.get("num_subap") or sa.get("num_subap") or 148),
+        cell_px=int(args.cell_px or mcfg.get("cell_px") or sa.get("cell_px") or 16),
+        image_size=int(args.image_size or mcfg.get("image_size") or sa.get("image_size") or 256),
+        outer_radius=float(args.outer_radius or mcfg.get("outer_radius") or sa.get("outer_radius") or 0.90),
         in_channels=int(mcfg.get("in_channels") or 1),
         base_ch=int(mcfg.get("base_ch") or (sa.get("base_ch") if sa.get("base_ch") else 32)),
         dim=int(mcfg.get("dim") or (sa.get("dim") or 128)),
@@ -112,354 +88,23 @@ def load_shack_model(ckpt_path, device):
         use_cell_mask=bool(mcfg.get("use_cell_mask", not sa.get("no_cell_mask", False))),
     )
     net = ShackRestoreNet(**cfg).to(device)
-    sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
     net.load_state_dict(sd, strict=True)
     net.eval()
-    return net, ck, cfg
+    geom = ShackGeometry(
+        num_subap=cfg["num_subap"], cell_px=cfg["cell_px"], image_size=cfg["image_size"],
+        outer_radius=cfg["outer_radius"], slope_per_px=meta.get("slope_per_px"),
+        spot_fwhm_px=meta.get("spot_fwhm_px", 3.0))
+    return net, ck, geom, meta, sa
 
 
-def load_psf_model(ckpt_path, device):
-    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-    mcfg = dict(ck.get("model_config") or {}) if isinstance(ck, dict) else {}
-    sa = ck.get("args") or {} if isinstance(ck, dict) else {}
-    base_ch = mcfg.get("base_ch") or sa.get("base_ch") or 24
-    num_subap = int(mcfg.get("num_subap") or sa.get("num_subap") or 148)
-    in_ch = int(mcfg.get("in_channels") or 2)
-    net = HartmannFFNet(num_subap=num_subap, in_channels=in_ch, base_ch=int(base_ch)).to(device)
-    sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
-    net.load_state_dict(sd, strict=True)
-    net.eval()
-    return net, ck, dict(num_subap=num_subap, in_channels=in_ch, base_ch=int(base_ch))
-
-
-@torch.no_grad()
-def infer_batch(net, imgs_np, device, batch_size=8):
-    outs = []
-    for s in range(0, len(imgs_np), batch_size):
-        x = torch.from_numpy(np.asarray(imgs_np[s:s+batch_size])).float().to(device)
-        if x.ndim == 3:
-            x = x[:, None]
-        outs.append(net(x).cpu().numpy())
-    return np.concatenate(outs, axis=0)
-
-
-def pick_representatives(samples, num_show=3):
-    """按「典型缺失 / 高缺失 / 大误差改善」挑选互不重复的样本（兼容无标签记录）。"""
-    pool = list(samples)
-    if not pool:
-        return []
-    has_t = "rmse_in" in pool[0]
-    miss_counts = sorted(s["n_miss"] for s in pool)
-    med_miss = miss_counts[len(miss_counts) // 2]
-
-    def miss_tiebreak(s):
-        return s["rmse_miss_in"] if has_t else s["flux_cv_in"]
-
-    s_typ = min(pool, key=lambda s: abs(s["n_miss"] - med_miss) - 0.05 * miss_tiebreak(s))
-    chosen = [s_typ]
-
-    rest_cands = [s for s in pool if all(s is not c for c in chosen)]
-    if num_show >= 2 and rest_cands:
-        thresh = np.percentile([s["n_miss"] for s in pool], 75)
-        band = [s for s in rest_cands if s["n_miss"] >= thresh]
-        key_fn = ((lambda s: (s["n_miss"], s["rmse_miss_in"])) if has_t
-                  else (lambda s: (s["n_miss"], s["flux_cv_in"])))
-        chosen.append(max(band or rest_cands, key=key_fn))
-
-    if num_show >= 3 and len(chosen) < num_show:
-        rest3 = [s for s in pool if all(s is not c for c in chosen)]
-        key3 = (lambda s: s["rmse_in"]) if has_t else (lambda s: s["flux_cv_in"])
-        chosen.append(max(rest3, key=key3))
-
-    for s in sorted(pool, key=(lambda s: (s["rmse_in"] - s["rmse_out"])) if has_t
-                   else (lambda s: s["flux_cv_in"]), reverse=True):
-        if len(chosen) >= num_show:
-            break
-        if all(s is not c for c in chosen):
-            chosen.append(s)
-    return chosen[:num_show]
-
-
-def run_showcase(args, net_s, ck_s, geom, device, cfg_sim):
-    out_dir = args.out_dir
-    os.makedirs(out_dir, exist_ok=True)
-    pool_samples = []
-
-    if args.data == "sim":
-        for i in range(args.num_pool):
-            s = simulate_sample(args.seed + i, cfg_sim)
-            pool_samples.append(s)
-        imgs_in = np.stack([s["input"] for s in pool_samples])[:, None]
-        targets = np.stack([s["target"] for s in pool_samples])
-        names = [f"sim_{args.seed + i}" for i in range(len(pool_samples))]
-    else:
-        if not args.data_dir or not os.path.isdir(args.data_dir):
-            raise ValueError("data=real 需要通过 --data_dir 指定真实图像目录")
-        from datasets.shack import IMG_EXTS
-        files = sorted(f for f in os.listdir(args.data_dir)
-                       if os.path.splitext(f)[1].lower() in IMG_EXTS)
-        files = files[:args.num_pool]
-        if not files:
-            raise FileNotFoundError(f"{args.data_dir} 中没有找到支持的图像文件")
-        img_scale = _parse_img_scale(args.img_scale)
-        raw_list = []
-        for f in files:
-            a, _ = read_gray_scaled(os.path.join(args.data_dir, f),
-                                    img_scale=img_scale, image_size=geom.image_size)
-            raw_list.append(a)
-        imgs_in = np.stack(raw_list)[:, None].astype(np.float32)
-        targets = None
-        names = files
-
-    preds = infer_batch(net_s, imgs_in, device, args.batch_size)
-    cp, fp = geom.centroids(preds)
-    ci_geom, fi = geom.centroids(imgs_in, subtract_floor=True)
-    ct, ft = (geom.centroids(targets) if targets is not None else (None, None))
-
-    records = []
-    for i, s_in in enumerate(pool_samples if args.data == "sim" else [None] * len(imgs_in)):
-        rec = dict(input=imgs_in[i, 0], pred=preds[i, 0], target=(targets[i] if targets is not None else None),
-                   name=names[i], flux_cv_in=float(fi[i].std() / (fi[i].mean() + 1e-12)),
-                   flux_cv_out=float(fp[i].std() / (fp[i].mean() + 1e-12)))
-        if s_in is not None:
-            rec["missing"] = np.asarray(s_in["missing"], dtype=bool)
-        else:
-            # 无标签时用低光通量阈值估计弱格（仅用于图上标注虚线框，不参与指标）
-            med_f = float(np.median(fi[i]))
-            rec["missing"] = (fi[i] < 0.35 * med_f)
-        rec["n_miss"] = int(rec["missing"].sum())
-        if ct is not None:
-            diff_in = ci_geom[i] - ct[i]
-            diff_out = cp[i] - ct[i]
-            m = rec["missing"]
-            rec["rmse_in"] = float(np.sqrt(np.mean(np.sum(diff_in ** 2, axis=1))))
-            rec["rmse_out"] = float(np.sqrt(np.mean(np.sum(diff_out ** 2, axis=1))))
-            rec["rmse_miss_in"] = float(np.sqrt(np.mean(np.sum(diff_in[m] ** 2, axis=1)))) if m.any() else 0.0
-            rec["rmse_miss_out"] = float(np.sqrt(np.mean(np.sum(diff_out[m] ** 2, axis=1)))) if m.any() else 0.0
-            banner = (f"{rec['name']}（缺失 {rec['n_miss']}/{geom.num_subap} 格）  |  "
-                      f"光通量 CV：{rec['flux_cv_in']:.2f} → {rec['flux_cv_out']:.3f}  |  "
-                      f"质心 RMSE：{rec['rmse_in']:.2f} → {rec['rmse_out']:.3f} px"
-                      + (f"（缺失格 {rec['rmse_miss_in']:.2f} → {rec['rmse_miss_out']:.2f} px）" if m.any() else ""))
-        else:
-            banner = (f"{rec['name']}  |  光通量 CV：{rec['flux_cv_in']:.3f} → {rec['flux_cv_out']:.3f}  |  "
-                      f"弱光/低通量格估计 {rec['n_miss']} 格（虚线框）")
-        rec["banner"] = banner
-        records.append(rec)
-
-    picked = pick_representatives(records, args.num_show)
-    overview_path = os.path.join(out_dir, "shack_overview.png")
-    plot_shack_full_comparison(picked, overview_path, title=(
-        "哈特曼子孔径阵列去噪与补全效果对比（256 × 256 全幅）"
-        if args.data == "sim" else "真实原始帧去噪补全前后对比"))
-    print(f">>> 已保存全幅对比大图: {overview_path}")
-
-    zoom_infos = []
-    zoom_dir = os.path.join(out_dir)
-    for i in range(min(args.num_zoom, len(picked))):
-        zp = os.path.join(zoom_dir, f"shack_local_zoom_{i}.png")
-        r = picked[i]
-        # 共用全幅色标观感：按该样本目标/输出上限归一色标
-        vmax = float(np.percentile((r["target"] if r["target"] is not None else r["pred"]).ravel(), 99.5))
-        info = plot_shack_local_zoom(r["input"], r["pred"], r["missing"], zp,
-                                     target_img=r["target"], geom=geom, vmax=vmax)
-        info["source"] = r["name"]
-        zoom_infos.append(info)
-        print(f">>> 已保存局部放大图: {zp}（示例格 #{info['cell_index']+1}）")
-
-    summary = {
-        "overview_image": os.path.basename(overview_path),
-        "local_zoom_images": [f"shack_local_zoom_{i}.png" for i in range(len(zoom_infos))],
-        "local_zoom_details": zoom_infos,
-        "shown_samples": [
-            {k: (v.tolist() if isinstance(v, np.ndarray) and k == "missing" else v)
-             for k, v in r.items() if k not in ("input", "pred", "target", "missing")}
-            for r in picked
-        ],
-    }
-    with open(os.path.join(out_dir, "shack_showcase_summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
-    return records, picked
-
-
-def run_joint_comparison(args, net_s, ck_s, geom, net_p, ck_p, psf_cfg, cfg_sim, device):
-    """在同一批湍流相位屏下运行 PSF→斜率网络与 Shack 去噪补全链路，并统一做 Zernike 波前反演。"""
-    sa_p = ck_p.get("args") or {}
-    extent = float(sa_p.get("extent", 4.8))
-    defocus = float(sa_p.get("defocus", 4.0))
-    noise_std = float(sa_p.get("noise", 0.002))
-    center = not bool(sa_p.get("no_center", False))
-    center_thr = float(sa_p.get("center_thr", 0.05))
-    w_rms = float(args.wavefront_rms if args.wavefront_rms is not None
-                  else sa_p.get("wavefront", 0.4))
-
-    sim = TurbulencePhaseScreen(image_size=256, extent=extent, n_max=7,
-                                wavefront_rms_waves=w_rms, seed=args.seed)
-    rng = np.random.default_rng(args.seed + 999)
-    rho2 = np.minimum(sim.rho, 1.0) ** 2
-    dph = defocus * (2.0 * rho2 - 1.0)
-
-    # 1) 采样共同湍流相位屏并生成 PSF 对
-    phis, coefs_true = [], []
-    psf_in = []
-    for _ in range(args.n_joint):
-        phi, gx, gy, a_true = sim.sample()
-        I1 = _to_image(_psf_from_phase(phi, sim.pupil), rng, noise_std)
-        I2 = _to_image(_psf_from_phase(phi, sim.pupil, dph), rng, noise_std)
-        if center:
-            I1 = center_psf(I1, center_thr)
-            I2 = center_psf(I2, center_thr)
-        psf_in.append(np.stack([I1, I2]))
-        phis.append(phi)
-        coefs_true.append(a_true)
-    coefs_true = np.stack(coefs_true)
-    psf_in = np.stack(psf_in)
-
-    # PSF→斜率网络推理 [N, 2N]（输出顺序为 build_circular_subap_coords 顺序）
-    psf_outs = []
-    with torch.no_grad():
-        for s in range(0, len(psf_in), args.batch_size):
-            x = torch.from_numpy(psf_in[s:s+args.batch_size]).float().to(device)
-            psf_outs.append(net_p(x).cpu().numpy())
-    S_psf = np.concatenate(psf_outs, axis=0)
-
-    # 2) 同一相位屏生成 Shack 哈特曼图 → 去噪补全 → COG 斜率
-    # 若 Shack 训练时的 outer_radius 与 PSF 坐标不一致，需重排/提示；两者默认均为 0.90 井字网格
-    coords_psf = build_circular_subap_coords(psf_cfg["num_subap"], 0.90)
-    coords_sh = geom.coords
-    if (psf_cfg["num_subap"] != geom.num_subap) or (not np.allclose(coords_psf, coords_sh, atol=1e-4)):
-        raise ValueError(
-            f"两个模型的子孔径布局不一致（PSF num_subap={psf_cfg['num_subap']}，Shack num_subap={geom.num_subap}，"
-            f"或 outer_radius 不同），无法在同一坐标系下直接对比斜率。")
-
-    joint_basis = ZernikeSlopeBasis(coords_psf, n_max=7, image_size=256, extent=extent)
-    S_true_lin = np.stack([joint_basis.G @ a for a in coefs_true])  # [N, 2N] 解析相位梯度标签
-
-    sh_inputs, sh_targets, sh_missing, sh_s_true_phys, sh_cog_in = [], [], [], [], []
-    for i, phi in enumerate(phis):
-        s = simulate_from_phase(phi, extent=extent, seed=args.seed * 1000 + i, cfg=cfg_sim)
-        sh_inputs.append(s["input"])
-        sh_targets.append(s["target"])
-        sh_missing.append(s["missing"])
-        sh_s_true_phys.append(s["slope"].reshape(-1))
-        sh_cog_in.append(s["cog_input"].reshape(-1))
-    sh_inputs = np.stack(sh_inputs)
-    sh_targets = np.stack(sh_targets)
-    sh_missing = np.stack(sh_missing)
-
-    P_rest = infer_batch(net_s, sh_inputs[:, None], device, args.batch_size)
-    cp, _ = geom.centroids(P_rest)
-    ct, _ = geom.centroids(sh_targets)
-    S_cog_in = np.asarray(sh_cog_in) * geom.slope_per_px
-    S_cog_out = geom.cog_to_slopes(cp)
-    S_cog_tgt = geom.cog_to_slopes(ct)
-
-    # 3) 统一经同一 ZernikeSlopeBasis 反演（剔除 piston 残差，单位 λ）
-    methods = {
-        "PSF": S_psf,
-        "COG_IN": S_cog_in,
-        "COG_OUT": S_cog_out,
-        "COG_TARGET": S_cog_tgt,
-    }
-    errs = wavefront_errors_from_slopes(methods, joint_basis, ref_coefs=coefs_true)
-    uncorr = wavefront_errors_from_slopes(
-        {"zero": np.zeros_like(S_psf)}, joint_basis, ref_coefs=coefs_true)["zero"]
-
-    print("\n" + "=" * 72)
-    print(f"同一波前下双链路波前反演对比（{args.n_joint} 帧，实际入射非 piston 波前 RMS={uncorr['rms']:.4f} λ）")
-    print("-" * 72)
-    print(f"  不校正基线（零斜率）                {uncorr['rms']:.4f} λ")
-    rows_cn = [
-        ("PSF→斜率网络 (HartmannFFNet)", "PSF"),
-        ("原始哈特曼图直接 COG", "COG_IN"),
-        ("Shack 去噪补全后 COG", "COG_OUT"),
-        ("干净目标参考图直接 COG (参考上限)", "COG_TARGET"),
-    ]
-    for label, key in rows_cn:
-        e = errs[key]
-        red_in = 100.0 * (1.0 - e["rms"] / uncorr["rms"]) if uncorr["rms"] > 1e-12 else 0.0
-        print(f"  {label:<36} {e['rms']:.4f} λ  (较不校正降低 {red_in:.1f}%)")
-    print("=" * 72)
-
-    out_dir = args.out_dir
-    os.makedirs(out_dir, exist_ok=True)
-    disp_labels = {
-        "PSF": "PSF 斜率网络反演",
-        "COG_IN": "原始图直接 COG 反演",
-        "COG_OUT": "去噪补全后 COG 反演",
-    }
-
-    # 3.1 选「三条链路表现都有代表性」的一帧做空间波前分布图（取去噪后 COG 残差中位数帧）
-    med_rms = float(np.median(errs["COG_OUT"]["rms_per_sample"]))
-    rep_idx = int(np.argmin(np.abs(errs["COG_OUT"]["rms_per_sample"] - med_rms)))
-    mc = []
-    for label, key in (("PSF 斜率网络", "PSF"), ("原始图直接 COG", "COG_IN"), ("去噪补全后 COG", "COG_OUT")):
-        mc.append((label, errs[key]["coefs"][rep_idx], errs[key]["rms_per_sample"][rep_idx]))
-    plot_wavefront_phase_and_residual(
-        coefs_true[rep_idx], mc, joint_basis,
-        os.path.join(out_dir, "joint_wavefront_maps.png"),
-        title=f"同一入射波前的多链路波前反演（代表样本 #{rep_idx}，单位 λ，已去 piston）")
-
-    # 3.2 全批波前残差 RMS 柱状图
-    bar_labels = ["不校正\n(零斜率)", "PSF→斜率\n网络", "原始哈特曼图\n直接 COG", "去噪补全后\nCOG"]
-    summary_bar_chart(
-        bar_labels, [uncorr["rms"], errs["PSF"]["rms"], errs["COG_IN"]["rms"], errs["COG_OUT"]["rms"]],
-        out_path=os.path.join(out_dir, "joint_wavefront_rms_bars.png"),
-        title=f"{args.n_joint} 帧平均波前残差 RMS 对比（非 piston，单位 λ）")
-
-    # 3.3 逐 Zernike 模态 RMSE（非 piston 模态）
-    keep = joint_basis.mode_n > 0
-    n_modes = int(keep.sum())
-    series = [
-        ("PSF 斜率网络", errs["PSF"]["per_mode_rmse"][keep], "#3b82f6"),
-        ("原始图直接 COG", errs["COG_IN"]["per_mode_rmse"][keep], "#94a3b8"),
-        ("去噪补全后 COG", errs["COG_OUT"]["per_mode_rmse"][keep], "#dc2626"),
-    ]
-    per_index_bar_plot(series, out_path=os.path.join(out_dir, "joint_per_mode_rmse.png"),
-                       xlabels=[f"{i+1}" for i in range(n_modes)],
-                       title="非 piston Zernike 模态重建 RMSE 对比（同一参考波前）",
-                       xlabel="非 piston Zernike 模态序号（按 Noll 顺序，1/2 为 x/y-tilt）", ylabel="RMSE (λ)")
-
-    # 3.4 斜率散点对比（统一相对解析相位梯度斜率 S_true_lin）
-    fig, axes = plt.subplots(1, 3, figsize=(17, 5.4))
-    for ax, (title_s, key) in zip(axes, (("PSF→斜率网络", "PSF"), ("原始图直接 COG（红点=缺失格）", "COG_IN"), ("去噪补全后 COG（红点=原缺失格）", "COG_OUT"))):
-        s_pred = S_psf if key == "PSF" else methods[key]
-        m_flat = sh_missing.reshape(-1) if key in ("COG_IN", "COG_OUT") else None
-        scatter_true_vs_pred(s_pred, S_true_lin, ax=ax, mask=m_flat, title=title_s,
-                             xlabel="解析相位梯度斜率真值", ylabel="估计斜率")
-    fig.suptitle(f"各链路输出斜率与解析相位梯度真值的散点对比（{args.n_joint} 帧）", fontsize=14, fontweight="bold")
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(os.path.join(out_dir, "joint_slope_scatter.png"), dpi=180)
-    plt.close(fig)
-
-    # 3.5 代表帧的斜率矢量场对比（原始 COG 面板圈出缺失子孔径位置）
-    quiver_panels = [
-        ("解析相位梯度斜率真值", coords_psf, S_true_lin[rep_idx].reshape(-1, 2), None),
-        ("PSF→斜率网络", coords_psf, S_psf[rep_idx].reshape(-1, 2), None),
-        ("原始哈特曼图直接 COG", coords_psf, S_cog_in[rep_idx].reshape(-1, 2), sh_missing[rep_idx]),
-        ("去噪补全后哈特曼图 COG", coords_psf, S_cog_out[rep_idx].reshape(-1, 2), sh_missing[rep_idx]),
-    ]
-    plot_slope_quiver_panels(quiver_panels, os.path.join(out_dir, "joint_slope_quiver.png"),
-                             title=f"代表样本 #{rep_idx} 的子孔径斜率矢量场对比（橙圈标出输入中缺失的子孔径位置）")
-
-    summary = {
-        "n_joint": int(args.n_joint),
-        "wavefront_rms_setting_waves": w_rms,
-        "rep_frame_index": rep_idx,
-        "uncorrected_rms_waves": uncorr["rms"],
-        "methods": {
-            key: {"rms_waves": errs[key]["rms"],
-                  "reduction_vs_uncorrected_pct": 100.0 * (1 - errs[key]["rms"] / uncorr["rms"]),
-                  "breakdown": errs[key]["breakdown"]}
-            for key in ("PSF", "COG_IN", "COG_OUT", "COG_TARGET")
-        },
-        "note": "全部斜率统一投影到同一个 ZernikeSlopeBasis；斜率单位为 rad/归一化光瞳半径。"
-                "Shack 的 COG 斜率经标定增益 slope_per_px 换算，包含子孔径方形像素窗口截断带来的少量尺度差异。",
-        "files": ["joint_wavefront_maps.png", "joint_wavefront_rms_bars.png",
-                  "joint_per_mode_rmse.png", "joint_slope_scatter.png", "joint_slope_quiver.png"],
-    }
-    with open(os.path.join(out_dir, "joint_wavefront_summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
-    print(f">>> 联合波前反演对比图与 JSON 已保存至 {out_dir}")
+def build_cfg_sim(geom, sa, extra_sim_set):
+    names = {f.name for f in fields(ShackSimConfig)}
+    sim_ov = parse_kv_overrides(sa.get("sim_set") or [], allowed=names)
+    sim_ov.update(parse_kv_overrides(extra_sim_set, allowed=names))
+    base = dict(image_size=geom.image_size, cell_px=geom.cell_px,
+                num_subap=geom.num_subap, outer_radius=geom.outer_radius)
+    base.update(sim_ov)
+    return ShackSimConfig(**base)
 
 
 def main():
@@ -469,20 +114,198 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.out_dir, exist_ok=True)
 
-    net_s, ck_s, cfg_s = load_shack_model(args.shack_weights, device)
-    geom = ShackGeometry(
-        num_subap=cfg_s["num_subap"], cell_px=cfg_s["cell_px"], image_size=cfg_s["image_size"],
-        outer_radius=cfg_s["outer_radius"])
-    sim_ov = _parse_overrides((ck_s.get("args") or {}).get("sim_set") or [])
-    sim_ov.update(_parse_overrides(args.sim_set))
-    cfg_sim = ShackSimConfig(image_size=geom.image_size, cell_px=geom.cell_px,
-                             num_subap=geom.num_subap, outer_radius=geom.outer_radius, **sim_ov)
+    net_s, ck_s, geom, meta_s, sa_s = load_shack_model(args.shack_weights, device, args)
+    cfg_sim = build_cfg_sim(geom, sa_s, args.sim_set)
+    B_pool = max(int(args.num_pool), 1)
 
-    run_showcase(args, net_s, ck_s, geom, device, cfg_sim)
+    I = T = aux = None
+    names = None
+    labeled = False
 
-    if args.psf_weights:
-        net_p, ck_p, psf_cfg = load_psf_model(args.psf_weights, device)
-        run_joint_comparison(args, net_s, ck_s, geom, net_p, ck_p, psf_cfg, cfg_sim, device)
+    if args.data == "sim":
+        samples = [simulate_sample(args.seed + i, cfg_sim) for i in range(B_pool)]
+        I = np.stack([s["input"] for s in samples]).astype(np.float32)[:, None]
+        T = np.stack([s["target"] for s in samples]).astype(np.float32)
+        aux = dict(
+            missing=np.stack([s["missing"] for s in samples]),
+            cog_input=np.stack([s["cog_input"] for s in samples]),
+            slope=np.stack([s["slope"] for s in samples]),
+        )
+        names = [f"sim_{args.seed + i}" for i in range(B_pool)]
+        labeled = True
+    else:
+        if not args.data_dir or not os.path.isdir(args.data_dir):
+            raise ValueError("data=real 需要通过 --data_dir 指定真实输入图像目录")
+        from datasets.shack import IMG_EXTS
+        files = sorted(f for f in os.listdir(args.data_dir)
+                       if os.path.splitext(f)[1].lower() in IMG_EXTS)[:B_pool]
+        if not files:
+            raise FileNotFoundError(f"{args.data_dir} 中没有找到支持的图像文件")
+        img_scale = parse_img_scale(args.img_scale, "auto")
+        I = np.stack([read_gray_scaled(os.path.join(args.data_dir, f),
+                                       img_scale=img_scale, image_size=geom.image_size)[0]
+                      for f in files]).astype(np.float32)[:, None]
+        names = files
+        B_pool = len(I)
+        if args.target_dir:
+            tfiles = sorted(f for f in os.listdir(args.target_dir)
+                            if os.path.splitext(f)[1].lower() in IMG_EXTS)[:len(files)]
+            if len(tfiles) != len(files):
+                raise ValueError(f"输入图像数({len(files)})与目标参考图数({len(tfiles)})不一致")
+            T = np.stack([read_gray_scaled(os.path.join(args.target_dir, f),
+                                           img_scale=img_scale, image_size=geom.image_size)[0]
+                          for f in tfiles]).astype(np.float32)
+            labeled = True
+
+    P = infer_batches(net_s, I, device, args.batch_size).reshape(len(I), geom.image_size, geom.image_size)
+    I2 = I.reshape(len(I), geom.image_size, geom.image_size)
+    cp, fp = geom.centroids(P)
+    ct, ft = (geom.centroids(T) if T is not None else (None, None))
+    ci, fi = geom.centroids(I, subtract_floor=True)
+    if aux is None:
+        aux = dict(cog_input=ci)
+    if "missing" not in aux:
+        med_f = np.maximum(np.median(fi, axis=1, keepdims=True), 1e-12)
+        aux["missing"] = (fi < 0.35 * med_f)
+    m = np.asarray(aux["missing"]).reshape(len(I), geom.num_subap) > 0.5
+
+    # ---- 1) 代表样本挑选（Shack 任务专属规则） ----
+    if labeled:
+        per = shack_batch_stats(P, T, geom, missing=aux["missing"], cog_input=aux["cog_input"],
+                                input_img=I, slope_true=aux.get("slope"))
+        records = []
+        for i in range(len(I)):
+            rec = dict(input=I2[i], pred=P[i], target=T[i], name=names[i], pool_idx=i,
+                       n_miss=int(m[i].sum()), missing=m[i],
+                       flux_cv_in=float(fp[i].std() / (fp[i].mean() + 1e-12)),
+                       rmse_in=float(per["cog_in_cent_rmse"][i]), rmse_out=float(per["cent_rmse"][i]),
+                       psnr_in=float(-10.0 * np.log10(max(np.mean((I2[i] - T[i]) ** 2), 1e-12))),
+                       psnr_out=float(per["psnr"][i]))
+            records.append(rec)
+        n_med_target = float(np.median([r["n_miss"] for r in records]))
+        selectors = [
+            ("典型缺失水平", lambda r: abs(r["n_miss"] - n_med_target), "min"),
+            ("高缺失率样本", lambda r: r["n_miss"], "max"),
+            ("质心改善最大", lambda r: r["rmse_in"] - r["rmse_out"], "max"),
+        ]
+    else:
+        u = shack_unlabeled_stats(I, P, geom)
+        records = []
+        for i in range(len(I)):
+            rec = dict(input=I2[i], pred=P[i], target=None, name=names[i], pool_idx=i,
+                       n_miss=int(m[i].sum()), missing=m[i],
+                       flux_cv_in=float(u["flux_cv_in"][i]), flux_cv_out=float(u["flux_cv_out"][i]))
+            records.append(rec)
+        selectors = [
+            ("典型缺失水平", lambda r: r["n_miss"], "median"),
+            ("输入闪烁最强", lambda r: r["flux_cv_in"], "max"),
+            ("光通量拉平改善最大", lambda r: r["flux_cv_in"] - r["flux_cv_out"], "max"),
+        ]
+
+    num_show = min(max(1, args.num_show), len(records))
+    picked = pick_representatives(records, selectors[:num_show], num_show=num_show)
+
+    # ---- 2) 展示级美图：全幅对比 + 局部放大 ----
+    overview_items = []
+    for r in picked:
+        if labeled:
+            banner = tr(
+                f"{r['name']}（输入缺失 {r['n_miss']}/{geom.num_subap} 格）  |  "
+                f"质心 RMSE：{r['rmse_in']:.2f} → {r['rmse_out']:.2f} px  |  PSNR：{r['psnr_in']:.1f} → {r['psnr_out']:.1f} dB",
+                f"{r['name']} | centroid RMSE: {r['rmse_in']:.2f} → {r['rmse_out']:.2f} px | PSNR: {r['psnr_in']:.1f} → {r['psnr_out']:.1f} dB",
+                zh)
+        else:
+            banner = tr(
+                f"{r['name']}  |  光通量 CV：{r['flux_cv_in']:.3f} → {r['flux_cv_out']:.3f}  |  "
+                f"低光通量估计弱格 {r['n_miss']} 个（仅示意）",
+                f"{r['name']} | flux CV: {r['flux_cv_in']:.3f} → {r['flux_cv_out']:.3f}", zh)
+        overview_items.append(dict(input=r["input"], pred=r["pred"], target=r["target"], banner=banner))
+
+    overview_path = os.path.join(args.out_dir, "shack_overview.png")
+    plot_shack_full_comparison(
+        overview_items, overview_path, zh=zh, dpi=args.dpi,
+        title=tr("哈特曼子孔径阵列去噪与补全效果对比（256 × 256 全幅）",
+                 "Shack-Hartmann Denoising & Completion Overview", zh) if labeled else
+        tr("真实哈特曼原始帧去噪补全前后对比", "Raw Shack Frame Restoration", zh))
+    print(f">>> 已保存全幅对比大图: {overview_path}")
+
+    zoom_files, zoom_infos = [], []
+    for i in range(min(args.num_zoom, len(picked))):
+        r = picked[i]
+        zp = os.path.join(args.out_dir, f"shack_local_zoom_{i}.png")
+        vmax = float(np.percentile((r["target"] if r["target"] is not None else r["pred"]).ravel(), 99.5))
+        info = plot_shack_local_zoom(r["input"], r["pred"], r["missing"], zp,
+                                     target_img=r["target"], geom=geom, vmax=vmax,
+                                     zh=zh, dpi=args.dpi)
+        info["source"] = r["name"]
+        zoom_files.append(os.path.basename(zp))
+        zoom_infos.append(info)
+        print(f">>> 已保存局部放大图: {zp}")
+
+    # ---- 3) 统计分析图套件（全部走 metrics/viz.py 公共图件） ----
+    stat_files, stat_summary = [], {}
+    if labeled:
+        rep_pool_indices = [r["pool_idx"] for r in picked[:3]]
+        st = shack_statistical_figures(
+            P, T, I, geom, args.out_dir, per=per, aux=aux,
+            rep_indices=rep_pool_indices, zh=zh, dpi=args.dpi, prefix="shack")
+        stat_files = st["files"]
+        stat_summary = st
+    else:
+        # 真实无标签帧：绘制无监督一致性指标分布与代表帧 COG 斜率矢量对比
+        panels = [
+            (tr("格间光通量 CV（越小越均匀）", "Flux CV", zh),
+             [(tr("补全前", "Before", zh), u["flux_cv_in"], PALETTE["slate"]),
+              (tr("补全后", "After", zh), u["flux_cv_out"], PALETTE["red"])], "flux CV"),
+            (tr("光斑质心位移 RMS", "Centroid displacement RMS", zh),
+             [(tr("补全前", "Before", zh), u["disp_rms_in"], PALETTE["slate"]),
+              (tr("补全后", "After", zh), u["disp_rms_out"], PALETTE["red"])], tr("位移 RMS（px）", "px", zh)),
+            (tr("低光通量格占比（输入）", "Low-flux cell fraction", zh),
+             [(tr("输入", "Input", zh), u["low_flux_frac"], PALETTE["amber"])], tr("占比", "Fraction", zh)),
+            (tr("低光通量格补全成功率", "Low-flux filling rate", zh),
+             [(tr("成功率", "Rate", zh), u["filled_low_flux_frac"], PALETTE["teal"])], tr("比例", "Fraction", zh)),
+        ]
+        p_ud = os.path.join(args.out_dir, "shack_metric_distributions.png")
+        plot_metric_boxstrip_grid(
+            panels, p_ud, zh=zh, ncols=2, dpi=args.dpi,
+            title=tr("真实无标签帧去噪补全一致性统计（无需真值的指标）",
+                     "Unlabeled Restoration Consistency Statistics", zh),
+            subtitle=tr("统计口径：光通量 CV、格内位移 RMS、低光通量格（<0.25×全图中位通量）占比与补全率",
+                        "Unsupervised consistency metrics", zh))
+        r0 = picked[0]["pool_idx"]
+        p_uq = os.path.join(args.out_dir, "shack_slope_quiver.png")
+        plot_slope_quiver_panels([
+            (tr("原始帧直接 COG 斜率", "Raw direct COG slopes", zh), geom.coords,
+             geom.cog_to_slopes(ci[r0:r0+1])[0].reshape(geom.num_subap, 2), m[r0]),
+            (tr("复原图像 COG 斜率", "Restored COG slopes", zh), geom.coords,
+             geom.cog_to_slopes(cp[r0:r0+1])[0].reshape(geom.num_subap, 2), m[r0]),
+        ], p_uq, zh=zh, dpi=args.dpi,
+            title=tr(f"真实代表帧 #{r0} 的 COG 斜率矢量（无真值，橙圈为估计弱格位置）",
+                     f"Representative COG Slope Field (frame #{r0})", zh))
+        stat_files = [p_ud, p_uq]
+        stat_summary = {k: float(np.nanmean(v)) for k, v in u.items()}
+
+    summary = {
+        "task": "shack（含噪/强闪烁哈特曼图像去噪与补全）",
+        "note": "本分析仅针对 Shack 图像复原任务内部（输入基线 vs 复原输出，相对本任务目标参考图），不涉及 PSF→斜率任务。",
+        "weights": os.path.abspath(args.shack_weights),
+        "data_mode": args.data,
+        "labeled": bool(labeled),
+        "num_pool_samples": int(len(I)),
+        "pool_mean_metrics": stat_summary,
+        "showcase": {
+            "overview_image": os.path.basename(overview_path),
+            "local_zoom_images": zoom_files,
+            "local_zoom_details": zoom_infos,
+            "shown_samples": [{k: v for k, v in r.items()
+                               if k not in ("input", "pred", "target", "missing")} for r in picked],
+        },
+        "statistical_figures": [os.path.basename(f) for f in stat_files],
+    }
+    save_json(os.path.join(args.out_dir, "shack_analysis_summary.json"), summary)
+    print(f"\n>>> Shack 去噪补全独立分析完成，全部结果已保存至: {os.path.abspath(args.out_dir)}")
+    for f in [overview_path] + stat_files:
+        print("    -", os.path.basename(f))
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""评估指标。
+"""斜率与 Zernike 波前公共评估指标（各任务独立调用的「打分尺」）。
 
-Zernike 在这里**只作为打分尺**：把预测的 148×2 斜率重建成波前，算残差 RMS（λ）。
-网络前向不经过 Zernike。
+Zernike 在这里只作为公共数学尺：把任意一组与 `coords` 同顺序的子孔径斜率投影成 Zernike 系数并合成波前，
+再与**本任务自身真值**（如 PSF→斜率任务的相位梯度真值/系数，或图像复原任务的目标参考 COG 斜率）比较。
+本模块不做跨任务比较，网络前向也不经过 Zernike。
 """
 import math
 
@@ -156,22 +157,40 @@ def sign_error_ratio(pred, target):
     return float(np.mean(np.sign(p) * np.sign(t) < 0))
 
 
-def wavefront_errors_from_slopes(slope_dict, basis, ref_coefs=None, ref_slopes=None,
-                                 remove_tilt=False):
-    """对多组候选斜率统一用 `basis` 做 Zernike 波前反演并计算相对参考波前的残差。
-
-    适用：`hartmann`（PSF→斜率网络输出）、`shack`（哈特曼图直接 COG 或恢复图 COG）等任意
-    采用同一 `coords` 顺序、单位 rad/归一化光瞳半径 的斜率源。
+def per_subaperture_slope_error(pred, target):
+    """逐子孔径斜率矢量误差幅值 sqrt((sx_p-sx_t)^2 + (sy_p-sy_t)^2)。
 
     Args:
-        slope_dict:  ``{方法名: slopes [B,2N] 或 [B,N,2]}``
+        pred, target: [B, 2N] 展平斜率或 [B, N, 2] 斜率
+    Returns:
+        float64 [B, N] 逐样本逐子孔径误差幅值
+    """
+    p = np.asarray(pred, dtype=np.float64)
+    t = np.asarray(target, dtype=np.float64)
+    if p.ndim == 2:
+        p = p.reshape(p.shape[0], p.shape[1] // 2, 2)
+    if t.ndim == 2:
+        t = t.reshape(t.shape[0], t.shape[1] // 2, 2)
+    return np.sqrt(np.sum((p - t) ** 2, axis=-1))
+
+
+def wavefront_errors_from_slopes(slope_dict, basis, ref_coefs=None, ref_slopes=None,
+                                 remove_tilt=False):
+    """对同一任务内部的一组候选斜率集合统一用 `basis` 做 Zernike 投影并计算相对参考的残差。
+
+    例如：图像复原任务内比较「不校正基线 / 原始图 COG / 复原后 COG」相对目标参考 COG 的残差；
+    或斜率反演任务内比较「不校正基线 / 网络预测斜率」相对相位真值系数的残差。
+    `slope_dict` 中的每一项都属于同一任务、同一 `coords` 顺序与斜率量纲。
+
+    Args:
+        slope_dict:  ``{候选名: slopes [B,2N] 或 [B,N,2]}``
         basis:       `ZernikeSlopeBasis`
         ref_coefs:   可选真值 Zernike 系数 [B, K]（波长单位）；与 `ref_slopes` 二选一
         ref_slopes:  可选参考斜率（例如目标参考图 COG 斜率），内部经 `basis` 投影为参考系数
         remove_tilt: 除 piston 外是否一并剔除整体 tilt（n=1）
 
     Returns:
-        dict：``{方法名: {"rms": float, "rms_per_sample": [B], "coefs": [B,K],
+        dict：``{候选名: {"rms": float, "rms_per_sample": [B], "coefs": [B,K],
         "per_mode_rmse": [K], "breakdown": {"tilt","low","mid","high","total"}}}``
     """
     if ref_coefs is None and ref_slopes is None:

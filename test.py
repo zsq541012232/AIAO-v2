@@ -374,19 +374,27 @@ def main():
     # ---- hartmann / zernike 原有评估 ----
     lines = ["=" * 62, f"评估报告  task={args.task}  model={model_name}",
              f"输入通道: {prefixes}", f"测试样本: {n}", "-" * 62]
+    basis_h, coefs_h, coords_h = None, None, None
     if args.task == "hartmann":
+        from models.hartmann_geometry import build_circular_subap_coords
+        num_sub_h = int(meta.get("num_subap") or model_cfg.get("num_subap") or P.shape[-1] // 2)
+        coords_h = meta.get("coords")
+        if coords_h is None:
+            coords_h = build_circular_subap_coords(num_sub_h)
+        basis_h = ZernikeSlopeBasis(
+            coords_h, n_max=7, image_size=int(meta.get("image_size", image_size)),
+            extent=float(meta.get("extent", _pick(args.extent, saved_args, "extent", 4.8))),
+            sub_radius=meta.get("sub_radius"))
         rel, cos = slope_metrics(P, T)
         lines += [f"斜率 relRMSE          {rel:.4f}",
                   f"斜率 cos              {cos:.4f}",
                   f"输出形状              {P.shape}  (展平 [x0,y0,x1,y1,...])"]
         coefs = meta.get("coefs_test")
         if coefs is not None and len(coefs) == n:
-            basis = ZernikeSlopeBasis(
-                meta["coords"], n_max=7, image_size=meta["image_size"],
-                extent=meta["extent"], sub_radius=meta["sub_radius"])
-            total, per = wavefront_rms(P, coefs, basis)
-            bd = mode_breakdown(per, basis.mode_n)
-            zero, _ = wavefront_rms(np.zeros_like(P), coefs, basis)
+            coefs_h = coefs
+            total, per = wavefront_rms(P, coefs, basis_h)
+            bd = mode_breakdown(per, basis_h.mode_n)
+            zero, _ = wavefront_rms(np.zeros_like(P), coefs, basis_h)
             lines += ["-" * 62,
                       f"不校正基线残差        {zero:.4f} λ",
                       f"测试残差              {total:.4f} λ",
@@ -423,7 +431,8 @@ def main():
     pd.DataFrame(rows).to_csv(os.path.join(results_dir, f"{args.task}_samples.csv"), index=False)
 
     if args.task == "hartmann":
-        _plot_hartmann(P, T, results_dir, samples_dir, args, I)
+        _plot_hartmann(P, T, results_dir, samples_dir, args, I,
+                       basis=basis_h, true_coefs=coefs_h, coords=coords_h)
     else:
         _plot_zernike(P, T, results_dir, samples_dir, args, I)
     print(f">>> 结果已保存至 {results_dir}")
@@ -603,9 +612,10 @@ def _plot_shack(P, T, I, per, geom, summ, results_dir, samples_dir, args, aux):
                           args.num_visualize, aux)
 
 
-def _plot_hartmann(P, T, results_dir, samples_dir, args, I):
+def _plot_hartmann(P, T, results_dir, samples_dir, args, I, basis=None, true_coefs=None, coords=None):
     """薄封装：统一实现见 `metrics.viz.plot_hartmann_test_suite`。"""
-    plot_hartmann_test_suite(P, T, I, results_dir, samples_dir, args.num_visualize)
+    plot_hartmann_test_suite(P, T, I, results_dir, samples_dir, args.num_visualize,
+                             basis=basis, true_coefs=true_coefs, coords=coords)
 
 
 def _plot_zernike(P, T, results_dir, samples_dir, args, I):

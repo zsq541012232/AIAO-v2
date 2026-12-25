@@ -40,7 +40,7 @@ AIAO/
 ├── metrics/                    评估与统一可视化
 │   ├── wavefront.py            ZernikeSlopeBasis（含 coefs_from_slopes / wavefront_map）/ 多源斜率波前反演误差
 │   ├── shack.py                ShackGeometry / PSNR / SSIM / COG 质心 RMSE / 波前残差 / 无标签统计
-│   └── viz.py                  统一绘图模块：散点/逐格柱状/波前柱 + Shack 全幅/局部放大美图 + 2D 波前分布与残差图（hartmann / shack / zernike 共用）
+│   └── viz.py                  统一绘图模块：公共原语 + 公共斜率/Zernike 图件 + Shack 专属图件 + PSF→斜率专属图件（分层解耦）
 ├── deploy/                     TensorRT 部署（C++ / DLL，TensorRT 8.6.1）
 │   ├── model_api.h             纯 C 接口（斜率 + Shack 图像 U8/U16）
 │   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（自动识别 kSlopes / kShackImage，线程安全）
@@ -50,9 +50,11 @@ AIAO/
 │   ├── build_engine.py         pth → ONNX → engine（sm_75 / FP16 / 数值校验 / sidecar）
 │   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
+├── analysis_common.py          分析脚本公共工程辅助（读权重/批量推理/参数解析/代表样本挑选/JSON）
 ├── train.py                    统一训练入口（--task）
 ├── test.py                     统一批量测试入口（--task；绘图委托给 metrics/viz.py）
-└── analyze_shack.py            展示级可视化与「PSF→斜率 / Shack 去噪→COG」联合波前反演分析脚本
+├── analyze_shack.py            Shack 图像去噪补全任务专属实验分析与展示图脚本（独立使用）
+└── analyze_hartmann.py         PSF→子孔径斜率反演任务专属实验分析与展示图脚本（独立使用）
 ```
 
 **已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
@@ -244,8 +246,9 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用，详见 [`dep
 
 ## 评估口径
 
-`metrics/wavefront.py` 中 Zernike **只作为打分尺**：把预测的 148×2 斜率
-用最小二乘重建成波前，与真值系数相减得残差 RMS（λ）。网络前向不经过 Zernike。
+`metrics/wavefront.py` 中的 `ZernikeSlopeBasis` 是**公共打分尺**：把斜率按最小二乘投影成 Zernike 系数并合成波前。
+各任务独立调用它并与**本任务自身的参考真值**比较（`hartmann` 相对相位真值系数；`shack` 主口径相对干净目标图 COG 斜率拟合的系数），
+不做跨任务链路对比，网络前向也不经过 Zernike。
 
 分解口径：`tilt (n=1)` / `低阶 (n=2,3)` / `中阶 (n=4,5)` / `高阶 (n=6,7)`。
 `wavefront_rms` 的总残差是**样本平均**，与 `mode_breakdown` 的 `total`
@@ -508,6 +511,7 @@ python test.py --task shack --weights runs/shack_finetune/weights/shack_best.pth
 - `results/shack_scatter.png`：恢复 COG 位移 `dx`/`dy` 相对目标 COG 位移的散点图（区分缺失格与未缺失格）；
 - `results/shack_rmse_per_subap.png`：按子孔径索引统计的 RMSE 分布；
 - `results/shack_wavefront_rms.png`：不校正 / 输入直接 COG / 网络恢复三种波前残差对比柱状图；
+- 另同步输出与 6.4 节共用的统计分析图：`shack_metric_distributions.png`、`shack_residual_maps.png`、`shack_slope_scatter_error.png`、`shack_slope_quiver.png`、`shack_wavefront_maps.png`、`shack_zernike_modes.png`；
 - `results/shack_samples_plots/sample_{i}.png`：前 `--num_visualize`（默认 10）帧的 2×3 图
   （输入 / 目标 / 恢复 / 残差热力图 / 目标与恢复位移矢量 quiver 对比（圈出缺失格）/ 逐格光通量拉平曲线）；
 - `results/shack_pred.npz`（压缩格式）：逐像素 `pred` / `true` / `input` 及 `missing / cog_input / centroid / slope`。
@@ -532,59 +536,85 @@ python test.py --task shack --data real --data_dir path/to/raw \
 - `results/shack_samples_plots/real_sample_{i}.png`：输入 / 恢复 / 差值三联图（前 `--num_visualize` 帧）；
   另由公共模块生成汇总两列大图 `results/shack_real_overview.png`。
 
-#### 6.4 展示级大图、局部放大与统一波前反演（`analyze_shack.py`）
+#### 6.4 两个独立任务的分析脚本与公共可视化模块
 
-**为什么不删掉 `test.py`？** 两者职责不同，代码已经拆分且消除了重复绘图逻辑：
+**任务边界说明（重要）**：`hartmann` 与 `shack` 是两个物理定义不同的任务，分析和评估**相互独立、不做跨任务链路对比**：
 
-| 脚本 / 模块 | 定位 |
+| 任务 | 训练/测试 `--task` | 输入 | 网络与输出 | 标签 / 参考真值 |
+|---|---|---|---|---|
+| **PSF → 哈特曼子孔径斜率反演** | `hartmann` | 在焦 + 离焦 PSF 图像对（无强闪烁导致的子孔径光斑缺失） | `HartmannFFNet` → `2N` 个子孔径 `(sx, sy)` 斜率（展平 `[x0,y0,...]`） | 无噪声、无强闪烁的理想相位梯度斜率（仿真相位梯度 / 实测 `HSSlop*.txt`），以及仿真真值 Zernike 系数 `coefs` |
+| **含噪/强闪烁哈特曼图像复原** | `shack` | 含噪声、强闪烁、部分子孔径暗格/缺失的哈特曼整幅图 | `ShackRestoreNet` → 复原后的干净完整哈特曼整幅图 | 干净完整目标图（`target`），COG 斜率与波前指标均相对目标参考图 COG 计算 |
+
+因此已移除旧的 `analyze_shack.py --psf_weights` 联合对比模式与所有 `joint_*` 跨任务输出。两个任务现在各有独立的分析脚本，同时共享底层代码与图件库：
+
+| 模块 / 脚本 | 定位与共享内容 |
 |---|---|
-| `test.py` | **测试集批量指标评估**：自动复现 `split_indices`、统计均值与分项指标、写 CSV/JSON、无标签真实帧批量落盘 `.npy` 与 16-bit PNG。文件内不再手写散点/柱状代码，统一调用 `metrics/viz.py` 中的 `plot_*_test_suite`。 |
-| `metrics/viz.py` | **全部绘图的唯一公共实现**：通用真值-预测散点、逐子孔径/模态柱状、波前残差柱（`shack`/`hartmann`/`zernike` 三个任务共用），以及 Shack 全幅对比大图、缺失格局部放大图、2D 波前相位/残差图、斜率矢量图。自动检测系统 CJK 字体（有中文则用中文，无中文字体自动回退英文，服务器不会出现方框乱码），复杂多面板采用英寸绝对坐标排版避免重叠。 |
-| `analyze_shack.py` | **报告/论文级单帧与少帧展示图 + 跨模型统一波前反演对比**：自动从候选池挑出「典型缺失 / 高缺失 / 大位移」代表帧，输出配色统一的大图。 |
+| `analysis_common.py`（公共模块） | 两个分析脚本共用的**非绘图工程辅助**：`load_checkpoint`（读权重与配置）、`infer_batches`（批量推理）、`parse_kv_overrides` / `parse_img_scale`（参数解析）、`pick_representatives`（多准则代表样本去重挑选）、`save_json`（严格 JSON，NaN→null） |
+| `models/hartmann_geometry.py`、`metrics/wavefront.py` | **公共几何与打分尺**：子孔径井字坐标 `build_circular_subap_coords` / 像素布局；`ZernikeSlopeBasis`（`coefs_from_slopes` / `wavefront_map`）、`slope_metrics`、`per_subaperture_slope_error`、`wavefront_errors_from_slopes`（只把**同一任务内部**的一组候选斜率投影到同一 Zernike 尺并与本任务参考比较） |
+| `metrics/shack.py` | **Shack 复原任务专属指标**：`ShackGeometry`（格内 COG 与 `slope_per_px` 标定增益）、PSNR/SSIM/质心 RMSE/光通量 CV/`shack_unlabeled_stats` |
+| `metrics/viz.py`（全部绘图唯一实现） | 分四层组织：① 公共基础原语（字体自适应、英寸绝对排版、散点、柱状、`plot_metric_boxstrip_grid` 箱线+散点分布图）；② 公共斜率/Zernike 分析图件（`plot_slope_scatter_error` 五联误差图、`plot_slope_quiver_panels`、`plot_wavefront_phase_and_residual`、`plot_zernike_modal_analysis`）；③ **Shack 专属图件**（`plot_shack_full_comparison`、`plot_shack_local_zoom`、`plot_shack_residual_maps`、`shack_statistical_figures`）；④ **PSF→斜率专属图件**（`plot_hartmann_psf_showcase`、`hartmann_statistical_figures`）。自动检测中文字体（无中文环境自动回退英文），复杂多面板采用英寸绝对定位与自动防溢出标题，避免重叠/裁切 |
+| `test.py` | 测试集批量指标评估入口，调用上述 `plot_*_test_suite`；**与两个分析脚本产出同一套统计分析图**（同时保留原有兼容文件名），不再手写绘图代码 |
+| `analyze_shack.py` | **只分析 Shack 图像去噪补全任务**：全幅三列/两列展示大图、缺失局部放大图，以及本任务内部的指标分布、误差抑制热力图、COG 斜率五联分析、Zernike 波前拟合与模态误差图。支持真实无标签帧与成对真实帧（`--target_dir`） |
+| `analyze_hartmann.py` | **只分析 PSF→斜率任务**：不 import Shack 模型/仿真/`ShackGeometry`，输出 PSF 对+斜率矢量展示大图、斜率五联误差图、斜率矢量叠加图、由预测斜率拟合的 2D 波前相位与残差、Zernike 模态误差与测试指标分布图 |
 
-常用命令：
+##### A. Shack 去噪补全独立分析（`analyze_shack.py`）
 
 ```bash
-# 1) 仿真去噪补全展示：shack_overview.png + 2 张缺失局部放大图 + shack_showcase_summary.json
-python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_out
+# 1) 仿真有真值：全幅对比 + 局部放大 + 整套统计分析图
+python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_shack_out
 
-# 2) 真实无标签帧展示（自动识别 8/16-bit 并按位深缩放；自动切换为「补全前/补全后」两列）
+# 2) 真实无标签帧（自动识别 8/16-bit 位深缩放，自动切「补全前 / 补全后」两列）
 python analyze_shack.py --shack_weights weights/shack_best.pth \
-    --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_real
+    --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_shack_real
 
-# 3) 同时传入 PSF→斜率模型权重：开启同一湍流波前下两条链路的联合波前反演对比
-python analyze_shack.py --shack_weights weights/shack_best.pth \
-    --psf_weights weights/hartmann_best.pth --out_dir analysis_joint --n_joint 16
+# 3) 成对真实数据（按文件名排序一一对应；--shack_weights 也可简写为 --weights）
+python analyze_shack.py --weights weights/shack_best.pth \
+    --data real --data_dir raw_dir --target_dir clean_dir --out_dir analysis_shack_paired
+
+# 4) 测试更强湍流/缺失泛化：--sim_set 覆盖 ShackSimConfig 参数
+python analyze_shack.py --weights weights/shack_best.pth \
+    --sim_set dropout_prob=0.08 --num_pool 60 --out_dir analysis_shack_hard
 ```
 
-**第 3 种模式（联合波前反演）做了什么：**
+输出文件（均在 `--out_dir` 下）：
 
-- 用 `TurbulencePhaseScreen` 采样同一批湍流相位屏 `φ`：
-  - **链路 A（PSF 波前/斜率反演）**：由 `φ` 计算在焦与离焦 PSF 对（按 `hartmann` 训练相同的离焦量、噪声与质心归中处理）→ `HartmannFFNet` 直接预测 148 个子孔径斜率 `S_psf`；
-  - **链路 B（哈特曼去噪补全）**：用 `datasets.shack_sim.simulate_from_phase(phi, extent=...)`（由给定外部相位屏生成接收场的新接口，与常规 `simulate_sample` 共用完全相同的渲染与噪声代码）生成同一波前对应的原始哈特曼图与干净目标图 → 计算原始图直接 COG 斜率 `S_cog_in`，以及 `ShackRestoreNet` 恢复图 COG 斜率 `S_cog_out`。
-- 两组斜率物理单位一致（均为 `rad / 归一化光瞳半径`，子孔径排列同为 `build_circular_subap_coords`），统一通过**同一个 `ZernikeSlopeBasis`**（`wavefront_errors_from_slopes`）最小二乘反演为 Zernike 系数（单位：波长 λ），并合成二维波前相位图（`basis.wavefront_map`）。piston（`n=0`）不可观测统一剔除。
-- 输出文件（均在 `--out_dir` 下）：
-  - `joint_wavefront_maps.png`：代表样本的上排「2D 波前相位分布」（真值 vs 各方法反演）与下排「残差分布」（未校正 / 各方法，共享色标）；
-  - `joint_wavefront_rms_bars.png`：整批平均波前残差 RMS 对比柱（不校正 / PSF 斜率网络 / 原始直接 COG / 去噪补全后 COG）；
-  - `joint_per_mode_rmse.png`：非 piston 各 Zernike 模态的重建 RMSE 分组柱状图（观察 PSF 链路与 Shack 链路各自擅长的阶数）；
-  - `joint_slope_scatter.png`：三组斜率相对解析相位梯度真值的散点（COG 面板用红色标出原输入中缺失的子孔径）；
-  - `joint_slope_quiver.png`：代表样本的斜率矢量场四联图（橙圈标出缺失格位置）；
-  - `joint_wavefront_summary.json`：所有方法的残差 RMS、较不校正的降幅百分比与 tilt/低阶/中阶/高阶误差分解。
+- **有真值（sim / 带 `--target_dir` 的 real）**：
+  - `shack_overview.png`：代表帧（按典型缺失 / 高缺失 / 质心改善最大自动挑选互不重复样本）全幅三列对比大图；
+  - `shack_local_zoom_0..k.png`：缺失区域局部放大 + 光强剖面曲线 + 特写 + 子孔径光通量柱状图；
+  - `shack_metric_distributions.png`：补全前后 PSNR、SSIM、全体/缺失格质心 RMSE、光通量 CV、本任务 COG 波前残差共 6 组箱线+散点分布；
+  - `shack_residual_maps.png`：代表帧原图/复原/目标与补全前后残差五列对比（残差共享同一色标）；
+  - `shack_slope_scatter_error.png`：复原图 COG 斜率相对目标 COG 斜率的五联误差分析（sx/sy 散点、残差高斯拟合、光瞳格误差热力图、误差-半径关系、误差 CDF，红点标原缺失格）；
+  - `shack_slope_quiver.png`：代表帧目标 COG / 输入直接 COG / 复原后 COG 斜率矢量场（橙圈标原缺失格位置）；
+  - `shack_wavefront_maps.png`、`shack_zernike_modes.png`：**本任务内部** COG 斜率的 Zernike 波前拟合与模态误差（参考为干净目标图 COG 拟合系数，不含 PSF 模型）；
+  - `shack_analysis_summary.json`：汇总指标与代表帧信息。
+- **真实无标签（`--data real` 且无 `--target_dir`）**：输出两列 `shack_overview.png`、无标签版 `shack_local_zoom_*.png`、无监督指标分布 `shack_metric_distributions.png`（光通量 CV、位移 RMS、低光通量格占比与补全成功率）、原始/复原 COG 矢量对比 `shack_slope_quiver.png` 与汇总 JSON；不计算 RMSE。
 
-**实测联合对比参考数字**（CPU 沙箱小规模训练模型：Shack 模型为前文 0.505 M / 20 epoch / 1040 帧缓存；PSF 模型 `HartmannFFNet` 用默认 `base_ch=24` 在 1500 帧 × 10 epoch 训练、200 帧独立测试集 `relRMSE=0.489, cos=0.872`）：
+##### B. PSF→斜率独立分析（`analyze_hartmann.py`）
 
-在同一批 16 帧独立采样湍流相位屏上（实际入射非 piston 波前残差基线 `0.2343 λ`，单位均为 λ）：
+```bash
+# 1) 仿真独立测试样本（自动按 ckpt model_config 恢复网络结构，默认 seed=2026 与训练错开）
+python analyze_hartmann.py --weights weights/hartmann_best.pth --out_dir analysis_hartmann_out
 
-| 波前估计链路 | 相对真值波前残差 RMS（λ） | 较不校正降低 |
-|---|---:|---:|
-| 不校正（零斜率基线） | 0.2343 | 0% |
-| PSF → 斜率网络（`HartmannFFNet`）直接输出 | 0.0888 | 62.1% |
-| 原始闪烁/缺失哈特曼图直接 COG | 0.0948 | 59.6% |
-| **Shack 去噪补全后哈特曼图 COG** | **0.0190** | **91.9%** |
-| （参考上限）干净目标参考图直接 COG | 0.0058 | 97.5% |
+# 2) 实测 PSF 目录（IFimg* / DFimg* / HSSlop*.txt）
+python analyze_hartmann.py --weights weights/hartmann_best.pth \
+    --data real --data_dir path/to/psf_data --img_scale 255 --out_dir analysis_hartmann_real
 
-去噪补全后的 COG 斜率散点与解析相位梯度真值相关系数约 **0.99**，波前残差比直接 PSF→斜率网络低约 4.7 倍
-（注：PSF 网络只训练了 10 epoch，继续充分训练性能还会提升；此表用于验证「去噪补全保留并净化了相位斜率信息」这一物理链路结论，而非两条模型极限上限的严格公平竞赛）。
+# 3) 更强入射湍流或更大 PSF 噪声下的鲁棒性图件（无需重训）
+python analyze_hartmann.py --weights weights/hartmann_best.pth \
+    --wavefront 0.8 --noise 0.01 --num_pool 80 --out_dir analysis_hartmann_strong
+```
+
+输出文件（均在 `--out_dir` 下）：
+
+- `hartmann_psf_showcase.png`：自动挑选典型 / 最好 / 最难代表帧，每行展示「在焦 PSF | 离焦 PSF（γ=0.65 拉伸凸显衍射结构）| 真值（蓝）vs 预测（红）矢量叠加 | 残差矢量（独立放大）」，行顶横幅标注 relRMSE、cos 与本任务 Zernike 波前残差；
+- `hartmann_slope_scatter_error.png`：预测斜率相对标签斜率的五联误差分析（sx/sy 散点、残差高斯拟合、光瞳各格误差热力图、误差随半径 r 分布、误差 CDF）；
+- `hartmann_slope_quiver.png`：代表帧标签真值 / 预测 / 叠加对照的斜率矢量场；
+- `hartmann_wavefront_maps.png`：由预测斜率经 `ZernikeSlopeBasis` 拟合的 2D 波前相位与相对本任务真值的残差（仿真用 `coefs` 真值系数；实测无 `coefs` 时用标签斜率拟合系数作参考并在 JSON 中注明）；
+- `hartmann_zernike_modes.png`：非 piston 逐模态 RMSE（不校正零斜率基线 vs 网络预测）与径向阶（tilt/低/中/高/总）分解；
+- `hartmann_metric_distributions.png`：逐样本 relRMSE、cos 相似度分布与不校正/预测波前残差 RMS 分布（箱线 + 散点 + P50/P90 标注）；
+- `hartmann_analysis_summary.json`：全局与逐样本汇总指标、测试配置与图件清单。
+
+> `test.py --task hartmann` 与 `test.py --task shack` 在跑完测试集指标后，也会把上述对应的统计分析图一并写入 `results/`（并保留原有 `hartmann_scatter.png`、`shack_scatter.png`、`*_samples_plots/sample_{i}.png` 等兼容文件名）。`test.py` 仍保留用于标准测试集切分复现、批量延迟测试与 CSV 落盘；展示级代表帧挑选与美观大图用上述两个分析脚本即可。
 
 ---
 
