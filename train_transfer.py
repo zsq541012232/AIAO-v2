@@ -673,6 +673,156 @@ def _write_markdown_report(md_path, out_dir, context, real_table, regime_table, 
 
 
 # ===========================================================================
+# 统一综合评估（训练主流程与 analyze_transfer.py 复用）
+# ===========================================================================
+def evaluate_and_report(models_map, labels, args, sim, basis, device, test_ds,
+                        pre_hist, ft_histories, context, checkpoints,
+                        demo_info=None, hyperparameters=None, out_root=None,
+                        cached_rollouts=None, cached_guard_rollout=None,
+                        guard_config=None, verbose=True):
+    """统一综合评估：真实留出集 + 闭环仿真压力测试 + 模型在环 rollout + 出图 + 报告。
+
+    被 `train_transfer.py` 训练主流程与 `analyze_transfer.py`（对已保存权重重新评估出图，
+    无需重新训练）共同调用；所有测试池与随机种子固定，结果可复现。
+    传入 `cached_rollouts` / `cached_guard_rollout` 时复用已有在环结果（跳过 rollout 计算）。
+    """
+    out_root = out_root or args.out_root
+    fig_dir = os.path.join(out_root, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    model_order = list(models_map.keys())
+
+    # 固定真实测试输入缓存
+    Xte, Yte = [], []
+    for i in range(len(test_ds)):
+        x, y = test_ds[i]
+        Xte.append(x.numpy()); Yte.append(y.numpy())
+    Xte, Yte = np.stack(Xte), np.stack(Yte)
+
+    Xs, Ys, cs, rgs = sim.generate_dataset(args.n_stress, seed=args.seed + 9901)
+    real_table, regime_table, P_stress = {}, {}, {}
+    for mkey, m in models_map.items():
+        r_real, _ = evaluate_slope_model(m, Xte, Yte, device, basis, test_ds.coefs, None,
+                                         R_recon=sim.R_recon, ctrl_cols=sim.ctrl_cols,
+                                         exclude_tilt=not args.include_tilt)
+        real_table[mkey] = r_real
+        r_sim, P_sim = evaluate_slope_model(m, Xs, Ys, device, basis, cs, rgs,
+                                            R_recon=sim.R_recon, ctrl_cols=sim.ctrl_cols,
+                                            exclude_tilt=not args.include_tilt)
+        # 拆成按状态的字典供 overview 图使用
+        regime_table[mkey] = {
+            "rel": {rg: r_sim.get(f"rel_{rg}", float("nan")) for rg in REGIME_NAMES},
+            "dir_cos": {}, "wave_err": {rg: r_sim.get(f"wave_err_{rg}", float("nan")) for rg in REGIME_NAMES},
+        }
+        # 逐状态可控模态方向 cos（用真实斜率投影作参考）
+        u_hat_all = P_sim @ sim.R_recon.T
+        u_true_all = Ys.numpy() @ sim.R_recon.T
+        for rg in REGIME_NAMES:
+            mask = rgs == rg
+            if mask.any():
+                u_h, u_t = u_hat_all[mask], u_true_all[mask]
+                c = (u_h * u_t).sum(1) / (np.linalg.norm(u_h, axis=1) * np.linalg.norm(u_t, axis=1) + 1e-12)
+                regime_table[mkey]["dir_cos"][rg] = float(c.mean())
+        regime_table[mkey]["overall"] = {k: r_sim[k] for k in ("rel", "cos", "loss") if k in r_sim}
+        P_stress[mkey] = P_sim
+
+    gains = tuple(float(x) for x in args.rollout_gains.split(",") if x.strip())
+    if cached_rollouts is not None and all(k in cached_rollouts for k in models_map):
+        rollouts = {k: cached_rollouts[k] for k in models_map}
+        if verbose:
+            print(">>> 复用报告里已保存的闭环 rollout 结果（跳过在环仿真）")
+    else:
+        rollouts = {}
+        for mkey, m in models_map.items():
+            t0 = time.time()
+            rollouts[mkey] = run_closed_loop_rollout(
+                m, sim, n_episodes=args.rollout_episodes, steps=args.rollout_steps, gains=gains,
+                device=device, use_guard=False, batch_size=max(args.batch_size, 32),
+                seed=args.seed + 2026, atm_corr=args.rollout_atm_corr)
+            if verbose:
+                print(f"    在环闭环 rollout [{mkey}] 完成 ({time.time()-t0:.1f}s)", flush=True)
+
+    # 额外：迁移微调 + 安全指令限幅保护的在环测试（验证主机侧保护器的兜底作用）
+    guard_key = "transfer_ft" if "transfer_ft" in models_map else model_order[-1]
+    guard = ClosedLoopSafetyGuard()
+    if cached_guard_rollout is not None:
+        rollout_guarded = cached_guard_rollout
+    else:
+        rollout_guarded = run_closed_loop_rollout(
+            models_map[guard_key], sim, n_episodes=args.rollout_episodes, steps=args.rollout_steps,
+            gains=gains, device=device, use_guard=True, guard=guard, batch_size=max(args.batch_size, 32),
+            seed=args.seed + 2026, atm_corr=args.rollout_atm_corr)
+
+    # 挑选 3 个典型危险闭环样本展示：在真值波前幅值不低于该状态中位数的样本里，
+    # 选取「迁移微调相对纯真实微调误差下降最多」的代表（避免挑到极小残余导致矢量缩成点、
+    # 也避免展示纯真实微调本来就做对的样本）
+    showcase_samples = []
+    p_real = P_stress.get("real_only_ft", P_stress[model_order[-1]])
+    p_tr = P_stress.get("transfer_ft", P_stress[model_order[-1]])
+    keep_modes = basis.mode_n > 1
+    wave_rms_all = np.sqrt(np.sum(np.asarray(cs)[:, keep_modes] ** 2, axis=1))
+    err_real_all = np.linalg.norm(p_real - Ys.numpy(), axis=1) / (np.linalg.norm(Ys.numpy(), axis=1) + 1e-12)
+    err_tr_all = np.linalg.norm(p_tr - Ys.numpy(), axis=1) / (np.linalg.norm(Ys.numpy(), axis=1) + 1e-12)
+    for rg in ("overshoot", "diverging", "saturated", "transient"):
+        idxs = np.flatnonzero(rgs == rg)
+        if len(idxs) == 0:
+            continue
+        w_med = np.median(wave_rms_all[idxs])
+        sub = idxs[wave_rms_all[idxs] >= w_med]
+        if len(sub) == 0:
+            sub = idxs
+        gain_local = err_real_all[sub] - err_tr_all[sub]
+        best_local = int(sub[int(np.argmax(gain_local))])
+        if any(s["idx"] == best_local for s in showcase_samples):
+            continue
+        showcase_samples.append(dict(
+            idx=int(best_local), regime=rg, images=Xs[best_local].numpy(),
+            true_slope=Ys[best_local].numpy(), wave_rms=float(wave_rms_all[best_local]),
+            preds={m: P_stress[m][best_local] for m in model_order}))
+        if len(showcase_samples) >= 3:
+            break
+
+    plot_paths = plot_all_transfer_figures(
+        fig_dir, model_order, regime_table, real_table, rollouts,
+        pre_hist, ft_histories, showcase_samples, labels=labels, dpi=args.dpi)
+
+    md_path = os.path.join(out_root, "transfer_report.md")
+    _write_markdown_report(md_path, out_root, context, real_table, regime_table,
+                           rollouts, rollout_guarded, model_order, labels)
+
+    report = dict(
+        task="hartmann_psf_to_slope_ao_closed_loop_transfer",
+        real_data=context, demo_real_info=demo_info, model_order=model_order, labels=labels,
+        checkpoints=checkpoints,
+        hyperparameters=hyperparameters or {},
+        ao_config=asdict(sim.cfg),
+        real_test_metrics=real_table,
+        stress_overall_metrics={m: regime_table[m]["overall"] for m in model_order},
+        stress_worst_rel={m: max(v for r, v in regime_table[m]["rel"].items()
+                                 if r != "static" and np.isfinite(v)) for m in model_order},
+        regime_table=regime_table,
+        closed_loop_rollout=rollouts,
+        closed_loop_rollout_with_guard=rollout_guarded,
+        guard_config=guard_config or guard.cfg.to_dict(),
+        figures=plot_paths, markdown_report=md_path,
+    )
+    save_json(os.path.join(out_root, "transfer_report.json"), report)
+
+    if verbose:
+        print("\n" + "=" * 72)
+        print("迁移训练与闭环评估全部完成")
+        print("-" * 72)
+        for m in model_order:
+            rr = real_table[m]
+            wr = report["stress_worst_rel"][m]
+            print(f"  {labels.get(m, m):22s} | 真实测试 rel={rr['rel']:.4f} cos={rr['cos']:.4f} "
+                  f"波前抑制={rr.get('suppression_pct', 0):.1f}% | 仿真最差闭环状态 rel={wr:.4f}")
+        print(f"报告: {md_path}")
+        print(f"图件目录: {fig_dir}")
+        print("=" * 72)
+    return report
+
+
+# ===========================================================================
 # 主流程
 # ===========================================================================
 def main():
@@ -790,6 +940,7 @@ def main():
     # ---------------- 综合评估 ----------------
     print("\n>>> 开始统一综合评估（真实留出集 + 闭环压力测试 + 模型在环闭环 rollout）...", flush=True)
     labels = dict(DEFAULT_MODEL_LABELS)
+    models_map = {}
     static_init_model = None
     if args.init_weights and os.path.isfile(args.init_weights):
         try:
@@ -806,139 +957,24 @@ def main():
             print(">>> 已将 --init_weights 纯静态模型纳入对照评估（static_init）")
         except Exception as e:  # 结构不兼容时跳过而不中断主流程
             print(f">>> 跳过 static_init 对照（{args.init_weights} 加载失败: {e}）")
-    models_map = {}
     if static_init_model is not None:
         models_map["static_init"] = static_init_model
     models_map.update({"pretrain": model_pre, **{k: v["model"] for k, v in ft_results.items()}})
 
-    # 固定真实测试输入缓存
-    Xte, Yte = [], []
-    for i in range(len(test_ds)):
-        x, y = test_ds[i]
-        Xte.append(x.numpy()); Yte.append(y.numpy())
-    Xte, Yte = np.stack(Xte), np.stack(Yte)
-
-    Xs, Ys, cs, rgs = sim.generate_dataset(args.n_stress, seed=args.seed + 9901)
-    real_table, regime_table = {}, {}
-    P_stress = {}
-    for mkey, m in models_map.items():
-        r_real, _ = evaluate_slope_model(m, Xte, Yte, device, basis, test_ds.coefs, None,
-                                         R_recon=sim.R_recon, ctrl_cols=sim.ctrl_cols,
-                                         exclude_tilt=not args.include_tilt)
-        real_table[mkey] = r_real
-        r_sim, P_sim = evaluate_slope_model(m, Xs, Ys, device, basis, cs, rgs,
-                                            R_recon=sim.R_recon, ctrl_cols=sim.ctrl_cols,
-                                            exclude_tilt=not args.include_tilt)
-        # 拆成按状态的字典供 overview 图使用
-        regime_table[mkey] = {
-            "rel": {rg: r_sim.get(f"rel_{rg}", float("nan")) for rg in REGIME_NAMES},
-            "dir_cos": {}, "wave_err": {rg: r_sim.get(f"wave_err_{rg}", float("nan")) for rg in REGIME_NAMES},
-        }
-        # 逐状态可控模态方向 cos（用真实斜率投影作参考）
-        u_hat_all = P_sim @ sim.R_recon.T
-        u_true_all = Ys.numpy() @ sim.R_recon.T
-        for rg in REGIME_NAMES:
-            mask = rgs == rg
-            if mask.any():
-                u_h, u_t = u_hat_all[mask], u_true_all[mask]
-                c = (u_h * u_t).sum(1) / (np.linalg.norm(u_h, axis=1) * np.linalg.norm(u_t, axis=1) + 1e-12)
-                regime_table[mkey]["dir_cos"][rg] = float(c.mean())
-        regime_table[mkey]["overall"] = {k: r_sim[k] for k in ("rel", "cos", "loss") if k in r_sim}
-        P_stress[mkey] = P_sim
-
-    gains = tuple(float(x) for x in args.rollout_gains.split(",") if x.strip())
-    rollouts = {}
-    for mkey, m in models_map.items():
-        t0 = time.time()
-        rollouts[mkey] = run_closed_loop_rollout(
-            m, sim, n_episodes=args.rollout_episodes, steps=args.rollout_steps, gains=gains,
-            device=device, use_guard=False, batch_size=max(args.batch_size, 32),
-            seed=args.seed + 2026, atm_corr=args.rollout_atm_corr)
-        print(f"    在环闭环 rollout [{mkey}] 完成 ({time.time()-t0:.1f}s)", flush=True)
-
-    # 额外：迁移微调 + 安全指令限幅保护的在环测试（验证主机侧保护器的兜底作用）
-    guard = ClosedLoopSafetyGuard()
-    rollout_guarded = run_closed_loop_rollout(
-        models_map["transfer_ft"], sim, n_episodes=args.rollout_episodes, steps=args.rollout_steps,
-        gains=gains, device=device, use_guard=True, guard=guard, batch_size=max(args.batch_size, 32),
-        seed=args.seed + 2026, atm_corr=args.rollout_atm_corr)
-
-    # 挑选 3 个典型危险闭环样本展示：在真值波前幅值不低于该状态中位数的样本里，
-    # 选取纯真实微调相对误差较大的代表（避免挑到极小残余导致矢量缩成点、看不清方向结构）
-    model_order = list(models_map.keys())
-    showcase_samples = []
-    p_real = P_stress.get("real_only_ft", P_stress[model_order[-1]])
-    p_tr = P_stress.get("transfer_ft", P_stress[model_order[-1]])
-    keep_modes = basis.mode_n > 1
-    wave_rms_all = np.sqrt(np.sum(np.asarray(cs)[:, keep_modes] ** 2, axis=1))
-    err_real_all = np.linalg.norm(p_real - Ys.numpy(), axis=1) / (np.linalg.norm(Ys.numpy(), axis=1) + 1e-12)
-    err_tr_all = np.linalg.norm(p_tr - Ys.numpy(), axis=1) / (np.linalg.norm(Ys.numpy(), axis=1) + 1e-12)
-    for rg in ("overshoot", "diverging", "saturated", "transient"):
-        idxs = np.flatnonzero(rgs == rg)
-        if len(idxs) == 0:
-            continue
-        w_med = np.median(wave_rms_all[idxs])
-        sub = idxs[wave_rms_all[idxs] >= w_med]
-        if len(sub) == 0:
-            sub = idxs
-        # 在真值波前幅值不低于中位数的样本里，优先展示「迁移微调比纯真实微调误差下降最多」的代表样本
-        gain_local = err_real_all[sub] - err_tr_all[sub]
-        best_local = int(sub[int(np.argmax(gain_local))])
-        if any(s["idx"] == best_local for s in showcase_samples):
-            continue
-        wave_true_rms = float(wave_rms_all[best_local])
-        showcase_samples.append(dict(
-            idx=int(best_local), regime=rg, images=Xs[best_local].numpy(),
-            true_slope=Ys[best_local].numpy(), wave_rms=wave_true_rms,
-            preds={m: P_stress[m][best_local] for m in model_order}))
-        if len(showcase_samples) >= 3:
-            break
-
-    plot_paths = plot_all_transfer_figures(
-        fig_dir, model_order, regime_table, real_table, rollouts,
-        pre_hist, {k: v["history"] for k, v in ft_results.items()},
-        showcase_samples, labels=labels, dpi=args.dpi)
-
     context = dict(real_source=real_source, data_dir=data_dir, z_unit=args.z_unit,
                    z_scale=args.z_scale, z_piston=args.z_piston, include_tilt=bool(args.include_tilt),
                    init_weights=args.init_weights if static_init_model is not None else None)
-    md_path = os.path.join(args.out_root, "transfer_report.md")
-    _write_markdown_report(md_path, args.out_root, context, real_table, regime_table,
-                           rollouts, rollout_guarded, model_order, labels)
-
-    # 精简 JSON 摘要（不包含完整曲线大数组之外的冗余，但保留曲线用于复核）
-    report = dict(
-        task="hartmann_psf_to_slope_ao_closed_loop_transfer",
-        real_data=context, demo_real_info=demo_info, model_order=model_order, labels=labels,
-        checkpoints={**{k: v["ckpt_path"] for k, v in ft_results.items()}, "pretrain": pre_ckpt,
-                     **({"static_init": os.path.abspath(args.init_weights)} if static_init_model is not None else {})},
-        hyperparameters=dict(sim_replay_ratio=args.sim_replay_ratio, l2sp=args.l2sp,
-                             freeze_epochs=args.freeze_epochs, ft_epochs=args.ft_epochs,
-                             ft_lr=args.ft_lr, hard_regime_boost=args.hard_regime_boost),
-        ao_config=asdict(sim.cfg),
-        real_test_metrics=real_table,
-        stress_overall_metrics={m: regime_table[m]["overall"] for m in model_order},
-        stress_worst_rel={m: max(v for r, v in regime_table[m]["rel"].items()
-                                 if r != "static" and np.isfinite(v)) for m in model_order},
-        regime_table=regime_table,
-        closed_loop_rollout=rollouts,
-        closed_loop_rollout_with_guard=rollout_guarded,
-        guard_config=guard.cfg.to_dict(),
-        figures=plot_paths, markdown_report=md_path,
-    )
-    save_json(os.path.join(args.out_root, "transfer_report.json"), report)
-
-    print("\n" + "=" * 72)
-    print("迁移训练与闭环评估全部完成")
-    print("-" * 72)
-    for m in model_order:
-        rr = real_table[m]
-        wr = report["stress_worst_rel"][m]
-        print(f"  {labels.get(m, m):22s} | 真实测试 rel={rr['rel']:.4f} cos={rr['cos']:.4f} "
-              f"波前抑制={rr.get('suppression_pct', 0):.1f}% | 仿真最差闭环状态 rel={wr:.4f}")
-    print(f"报告: {md_path}")
-    print(f"图件目录: {fig_dir}")
-    print("=" * 72)
+    checkpoints = {**{k: v["ckpt_path"] for k, v in ft_results.items()}, "pretrain": pre_ckpt,
+                   **({"static_init": os.path.abspath(args.init_weights)}
+                      if static_init_model is not None else {})}
+    hyperparameters = dict(sim_replay_ratio=args.sim_replay_ratio, l2sp=args.l2sp,
+                           freeze_epochs=args.freeze_epochs, ft_epochs=args.ft_epochs,
+                           ft_lr=args.ft_lr, hard_regime_boost=args.hard_regime_boost)
+    evaluate_and_report(
+        models_map, labels, args, sim, basis, device, test_ds,
+        pre_hist, {k: v["history"] for k, v in ft_results.items()},
+        context, checkpoints, demo_info=demo_info, hyperparameters=hyperparameters,
+        out_root=args.out_root)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ AIAO/
 ├── analysis_common.py          分析脚本公共工程辅助（读权重/批量推理/参数解析/代表样本挑选/JSON）
 ├── train.py                    统一训练入口（--task）
 ├── train_transfer.py           PSF→斜率真实设备迁移入口（--stage pretrain/finetune/all，抗遗忘回放+L2-SP）
+├── analyze_transfer.py         对已训练迁移权重重新评估与重出图（读取 transfer_report.json，无需重训）
 ├── test.py                     统一批量测试入口（--task；绘图委托给 metrics/viz.py）
 ├── analyze_shack.py            Shack 图像去噪补全任务专属实验分析与展示图脚本（独立使用）
 └── analyze_hartmann.py         PSF→子孔径斜率反演任务专属实验分析与展示图脚本（独立使用）
@@ -284,7 +285,8 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用，详见 [`dep
 | `datasets/hartmann.py`（扩展） | 新增 `ZernikeLabeledSlopeDataset`：同时支持 `HSSlop*.txt` 斜率标签与 `ZerCof*.txt` 泽尼克系数标签；支持 35 个非 piston 或 36 个含 piston 文件（`--z_piston auto/with/without`），单位 `wave` 或 `rad`（`--z_unit`）以及额外乘数 `--z_scale`，默认剔除 tip/tilt（与 `center_psf` 归中消除倾斜可观测性一致）后通过 `basis.slopes_from_coefs` 精确换算成 296 维斜率。同时修复原 `_read_gray_float` 先 `convert("L")` 导致 16-bit 图像亮部被截断到 255 的问题（现复用保留原始位深的 `read_gray_scaled`）。 |
 | `metrics/wavefront.py`（扩展） | `ZernikeSlopeBasis` 新增 `slopes_from_coefs`（系数→斜率正向矩阵乘法，加速标签换算）与 `modal_reconstructor`（只对 DM 可控模态求最小二乘重构矩阵，避免把不可控高阶模态噪声反馈进 DM）；`G` 的构造优化为全模态一次梯度求值（数值结果不变，提速数十倍）。 |
 | `models/ao_safety.py` | `RelativeL2SP`（无量纲相对参数漂移正则 `sum||θ-θ0||²/sum||θ0||²`）；`ClosedLoopSafetyGuard`（主机侧指令限幅保护器：单模态增量上限、总增量范数上限、非有限输出拒绝并保持原指令，纯 numpy，不进 ONNX）；`run_closed_loop_rollout`（把网络真正放入闭环回路，逐迭代渲染 PSF → 网络预测斜率 → 可控模态重构 → DM 指令更新，统计残余波前收敛率、发散率、DM 行程饱和率与步均方向 cos）。 |
-| `train_transfer.py` | 统一入口 `--stage pretrain / finetune / all`。内置公平对照组 `real_only_ft`（与迁移组**同一个预训练权重**出发，但 `sim_replay_ratio=0, l2sp=0`），直接对比纯真实微调的遗忘程度与迁移组的保持效果。输出权重、CSV 历史、`transfer_report.json`、`transfer_report.md` 与 4 张实验图。 |
+| `train_transfer.py` | 统一入口 `--stage pretrain / finetune / all`。内置公平对照组 `real_only_ft`（与迁移组**同一个预训练权重**出发，但 `sim_replay_ratio=0, l2sp=0`），直接对比纯真实微调的遗忘程度与迁移组的保持效果。输出权重、CSV 历史、`transfer_report.json`、`transfer_report.md` 与 4 张实验图。核心评估逻辑抽成公共函数 `evaluate_and_report(...)` 供训练与重评估脚本复用。 |
+| `analyze_transfer.py` | 对已训练好的权重**重新评估、重新出图（无需重训）**：读取 `transfer_report.json` 里的权重路径、真实数据口径与 AO 配置，用与训练完全相同的固定种子重建真实留出测试集、闭环压力测试集与在环 rollout，重新生成 4 张图 + 报告。支持 `--out_root / --data_dir / --rollout_gains / --n_stress / --models / --skip_rollout` 等覆盖项。 |
 | `metrics/transfer_viz.py` | 4 张迁移专属图：`transfer_overview.png`（分状态斜率精度、相对预训练误差倍数热力图、真实集波前抑制、分状态方向余弦）、`transfer_closed_loop.png`（在环残余收敛曲线含 P10–P90 带 + 收敛/发散/DM 饱和率）、`transfer_training_curves.png`（预训练收敛 + 微调真实精度 vs 闭环状态保持曲线）、`transfer_hard_showcase.png`（危险状态下 PSF 与蓝真值/红预测矢量叠加）。 |
 
 ### 3. 真实采集数据的标签与单位约定（上真实设备前务必核对）
@@ -345,6 +347,21 @@ python train_transfer.py --stage all --quick --out_root /tmp/transfer_smoke
 - `weights/hartmann_real_only_ft_best.pth`：纯真实微调基线权重（用于对照）；
 - `transfer_report.md` / `transfer_report.json`：三组模型（若给了 `--init_weights` 还会额外纳入起点纯静态模型 `static_init` 作「未闭环预训练」对照）的真实测试指标、6 类闭环状态斜率精度与方向余弦、在环闭环 rollout 收敛/发散/DM 饱和率（含开启 `ClosedLoopSafetyGuard` 后的对照），全部测试池/随机种子固定，互不重叠；
 - `figures/` 下 4 张图。
+
+**重新评估 / 重出图（不重训）**：拿到报告和权重后，可用 `analyze_transfer.py` 按同一套固定测试池复现全部指标与图件；也适合改了增益区间、压力测试规模或图件排版后快速重出：
+
+```bash
+# 完整复评（真实留出集 + 6 状态压力测试 + 4 组在环 rollout + 出图 + 报告），结果与训练时逐位一致
+python analyze_transfer.py --report ./transfer_out/transfer_report.json
+
+# 换增益/换压力测试规模重评，输出到新目录（不动原结果）
+python analyze_transfer.py --report ./transfer_out/transfer_report.json --out_root /tmp/reeval \
+    --rollout_gains 0.3,0.6,1.0 --rollout_episodes 48 --rollout_steps 16 --n_stress 960
+
+# 快速重出图：只评估部分模型并复用报告里已保存的 rollout 结果
+python analyze_transfer.py --report ./transfer_out/transfer_report.json --models pretrain,transfer_ft \
+    --skip_rollout --out_root /tmp/reeval_fast
+```
 
 ### 5. 上真实 DM 闭环前的安全建议
 
