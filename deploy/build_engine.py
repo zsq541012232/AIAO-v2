@@ -16,9 +16,13 @@
   - 找不到 trtexec 时直接报错，并提示 --trtexec / TENSORRT_ROOT / TRTEXEC
 
 用法：
-    # 从 .pth 出发（导出 ONNX + 构建 + 校验）
+    # 从 .pth 出发（导出 ONNX + 构建 + 校验）—— 默认 --model auto 自动识别任务与结构
     python deploy/build_engine.py --weights weights/hartmann_best.pth \
         --out weights/hartmann.engine --fp16 --verify
+
+    # Shack-Hartmann 子孔径阵列去噪补全模型（输入/输出均为 [1,1,256,256]）
+    python deploy/build_engine.py --weights weights/shack_best.pth --model shack \
+        --out weights/shack.engine --fp16 --verify
 
     # 已有 ONNX 时只构建（校验需要 --weights 提供 PyTorch 参考值）
     python deploy/build_engine.py --onnx weights/hartmann.onnx \
@@ -31,6 +35,8 @@
 依赖：TensorRT 自带的 trtexec；--weights 另需 torch + numpy
 """
 import argparse
+import inspect
+import json
 import os
 import re
 import shutil
@@ -57,22 +63,32 @@ def parse_args():
     p.add_argument("--weights", type=str, default=None,
                    help="PyTorch 权重 .pth；给出时用 torch.onnx.export 导出 ONNX，"
                         "并作为 --verify 的参考")
-    p.add_argument("--onnx", type=str, default="weights/hartmann.onnx",
-                   help="ONNX 路径：给出 --weights 时为导出目标，否则为已有 ONNX")
-    p.add_argument("--out", type=str, default="weights/hartmann.engine")
+    p.add_argument("--model", type=str, default="auto",
+                   choices=["auto", "hartmann", "shack", "zernike_unet", "zernike_resnet"],
+                   help="模型类型；默认 auto 从 checkpoint 的 model_name / model_config / args 识别")
+    p.add_argument("--onnx", type=str, default=None,
+                   help="ONNX 路径：给出 --weights 时为导出目标（默认 <out 去扩展名>.onnx），"
+                        "否则为已有 ONNX")
+    p.add_argument("--out", type=str, default=None,
+                   help="engine 输出路径（默认 weights/hartmann.engine 或 weights/shack.engine）")
     p.add_argument("--fp16", action="store_true", help="启用 FP16（Turing GPU 支持）")
     p.add_argument("--workspace", type=int, default=1024, help="workspace 上限（MB）")
-    p.add_argument("--input_shape", type=str, default="1,2,256,256",
-                   help="输入 shape，逗号分隔；用于导出 dummy input 与校验输入")
-    p.add_argument("--base_ch", type=int, default=24,
-                   help="HartmannFFNet 基础通道数（需与训练时一致）")
+    p.add_argument("--input_shape", type=str, default=None,
+                   help="输入 shape，逗号分隔；不给时按模型/训练配置推断"
+                        "（hartmann 1,2,256,256；shack 1,1,256,256）")
+    p.add_argument("--base_ch", type=int, default=None,
+                   help="卷积基础通道（不给时从 checkpoint 读取，hartmann 默认 24，shack 默认 32）")
+    p.add_argument("--base_channels", type=int, default=None, help="ZernikeUNet 基础通道")
     p.add_argument("--opset", type=int, default=17, help="ONNX opset 版本")
     p.add_argument("--trtexec", type=str, default=None,
                    help="trtexec 可执行文件路径（默认按 TRTEXEC / PATH / TENSORRT_ROOT 查找）")
     p.add_argument("--verbose", action="store_true", help="打印 trtexec 详细日志")
     p.add_argument("--verify", action="store_true",
                    help="用 trtexec 跑一次 engine，与 PyTorch 前向比较数值误差"
-                        "（需要 --weights）")
+                        "（需要 --weights；误差超容差或解析失败以非 0 码退出）")
+    p.add_argument("--export_only", action="store_true",
+                   help="只导出 ONNX 与 <out 去扩展名>.config.json sidecar（需要 --weights），"
+                        "不调用 trtexec（无 GPU / 无 TensorRT 机器也可执行）")
     p.add_argument("--tolerance", type=float, default=2e-2,
                    help="允许的最大相对误差（最大绝对误差 / max|ref|）")
     return p.parse_args()
@@ -136,40 +152,196 @@ def check_gpu():
 # ---------------------------------------------------------------------------
 # pth → ONNX：torch.onnx.export(model, dummy_input, ONNX_PATH, ...)
 # ---------------------------------------------------------------------------
+def _resolve_model_name(args, ck):
+    if args.model and args.model != "auto":
+        return args.model
+    if isinstance(ck, dict):
+        if ck.get("model_name"):
+            return ck["model_name"]
+        sa = ck.get("args") or {}
+        t = sa.get("task")
+        if t == "shack":
+            return "shack"
+        if t == "hartmann":
+            return "hartmann"
+        if t == "zernike":
+            return sa.get("model") or "zernike_unet"
+        if sa.get("model"):
+            return sa["model"]
+    if args.onnx and "shack" in os.path.basename(args.onnx).lower():
+        return "shack"
+    return "hartmann"
+
+
+def resolve_paths_and_shape(args):
+    """根据 checkpoint 与 --model 补全默认 ONNX/engine 路径与输入 shape。"""
+    ck = None
+    if args.weights and os.path.exists(args.weights):
+        import torch
+        ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+    model_name = _resolve_model_name(args, ck)
+    args._model_name = model_name
+    default_stem = model_name
+    if args.out is None:
+        args.out = f"weights/{default_stem}.engine"
+    if args.onnx is None:
+        if args.weights:
+            args.onnx = os.path.splitext(args.out)[0] + ".onnx"
+        else:
+            args.onnx = f"weights/{default_stem}.onnx"
+
+    if args.input_shape is None:
+        mcfg = (ck.get("model_config") or {}) if isinstance(ck, dict) else {}
+        sa = (ck.get("args") or {}) if isinstance(ck, dict) else {}
+        if ck is None and args.onnx and os.path.isfile(args.onnx):
+            try:
+                import onnx
+                m = onnx.load(args.onnx)
+                dims = [int(d.dim_value) for d in m.graph.input[0].type.tensor_type.shape.dim]
+                odims = [int(d.dim_value) for d in m.graph.output[0].type.tensor_type.shape.dim]
+                if len(dims) == 4 and all(d > 0 for d in dims):
+                    args.input_shape = ",".join(str(d) for d in dims)
+                if len(odims) >= 2 and all(d > 0 for d in odims):
+                    args._out_shape = odims
+            except Exception as e:
+                print(f"    提示：未能从 ONNX 读取输入 shape（{e}），使用默认推断值")
+        if args.input_shape is None:
+            if model_name == "shack":
+                hw = int(mcfg.get("image_size") or sa.get("image_size") or 256)
+                args.input_shape = f"1,{int(mcfg.get('in_channels', 1))},{hw},{hw}"
+            elif model_name == "hartmann":
+                hw = int(sa.get("image_size") or 256)
+                ic = mcfg.get("in_channels") or len(str(sa.get("prefixes", "IFimg,DFimg")).split(","))
+                args.input_shape = f"1,{ic},{hw},{hw}"
+            else:
+                hw = int(sa.get("image_size") or 224)
+                ic = mcfg.get("in_channels") or len(str(sa.get("prefixes", "IFimg,DFimg")).split(","))
+                args.input_shape = f"1,{ic},{hw},{hw}"
+    print(f">>> 模型: {model_name}  input_shape: {args.input_shape}  out: {args.out}")
+
+
 def load_model(args):
-    """按训练时的方式加载 HartmannFFNet（CPU，eval）。"""
+    """按 checkpoint 的 model_config / args 加载对应任务模型（CPU，eval）。"""
     import torch
 
     from models import build_model
 
     shape = shape_tuple(args.input_shape)
-    net = build_model("hartmann", base_ch=args.base_ch, in_channels=shape[1])
     ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+    sa = (ck.get("args") or {}) if isinstance(ck, dict) else {}
+    mcfg = dict((ck.get("model_config") or {})) if isinstance(ck, dict) else {}
+    model_name = getattr(args, "_model_name", None) or _resolve_model_name(args, ck)
+
+    if model_name == "shack":
+        kw = dict(num_subap=int(mcfg.get("num_subap", sa.get("num_subap", 148))),
+                  cell_px=int(mcfg.get("cell_px", sa.get("cell_px", 16))),
+                  outer_radius=float(mcfg.get("outer_radius", sa.get("outer_radius", 0.90))),
+                  image_size=int(shape[-1]),
+                  in_channels=int(shape[1]),
+                  base_ch=int(args.base_ch or mcfg.get("base_ch") or sa.get("base_ch") or 32),
+                  dim=int(mcfg.get("dim", sa.get("dim", 128))),
+                  depth=int(mcfg.get("depth", sa.get("depth", 6))),
+                  heads=int(mcfg.get("heads", sa.get("heads", 4))),
+                  use_cell_mask=bool(mcfg.get("use_cell_mask", not sa.get("no_cell_mask", False))))
+    elif model_name == "hartmann":
+        kw = dict(num_subap=int(mcfg.get("num_subap", sa.get("num_subap", 148))),
+                  in_channels=int(shape[1]),
+                  base_ch=int(args.base_ch or mcfg.get("base_ch") or sa.get("base_ch") or 24))
+    elif model_name == "zernike_resnet":
+        kw = dict(num_outputs=int(mcfg.get("num_outputs", sa.get("num_modes", 35))),
+                  in_channels=int(shape[1]), weight_path=None)
+    else:
+        kw = dict(num_outputs=int(mcfg.get("num_outputs", sa.get("num_modes", 35))),
+                  in_channels=int(shape[1]),
+                  base_channels=int(args.base_channels or mcfg.get("base_channels")
+                                    or sa.get("base_channels") or 64))
+    net = build_model(model_name, **kw)
     sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
-    net.load_state_dict(sd)
+    net.load_state_dict(sd, strict=True)
     net.eval()
+    with torch.no_grad():
+        out = net(torch.rand(*shape))
+    args._out_shape = list(out.shape)
+    args._model_kwargs = kw
     print(f">>> 权重: {args.weights}")
-    print(f"    参数量 {net.num_parameters()/1e6:.3f} M，输出维度 {net.out_dim}")
+    print(f"    参数量 {sum(p.numel() for p in net.parameters())/1e6:.3f} M，"
+          f"输入 {list(shape)} → 输出 {args._out_shape}")
     return net
 
 
 def export_onnx(net, args):
-    """torch.onnx.export(model, dummy_input, ONNX_PATH, ...)。"""
+    """torch.onnx.export(model, dummy_input, ONNX_PATH, ...)（兼容各版本 dynamo 参数）。"""
     import torch
 
     shape = shape_tuple(args.input_shape)
     dummy_input = torch.rand(*shape)
     os.makedirs(os.path.dirname(os.path.abspath(args.onnx)), exist_ok=True)
-    torch.onnx.export(
-        net, dummy_input, args.onnx,
-        input_names=["input"], output_names=["output"],
-        opset_version=args.opset,
-        do_constant_folding=True,
-        dynamo=False,
-    )
+    kw = dict(input_names=["input"], output_names=["output"],
+              opset_version=args.opset, do_constant_folding=True)
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kw["dynamo"] = False      # 显式走 TorchScript 静态图导出（无需 onnxscript）
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=DeprecationWarning,
+                                message=".*legacy TorchScript-based ONNX export.*")
+        torch.onnx.export(net, dummy_input, args.onnx, **kw)
     size_kb = os.path.getsize(args.onnx) / 1024
     print(f">>> 已导出 ONNX: {args.onnx}  ({size_kb:.0f} KB, opset {args.opset})")
-    print(f"    input : {list(shape)}  output: [1, {net.out_dim}]")
+    print(f"    input : {list(shape)}  output: {getattr(args, '_out_shape', None)}")
+
+
+def save_sidecar(args):
+    """在 engine 旁写出预处理 / 形状约定 JSON，便于 C++ 与上位机核对参数。"""
+    mkwargs = getattr(args, "_model_kwargs", {}) or {}
+    is_shack = getattr(args, "_model_name", "hartmann") == "shack"
+    sa = {}
+    if args.weights and os.path.exists(args.weights):
+        import torch
+        ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+        if isinstance(ck, dict) and isinstance(ck.get("args"), dict):
+            sa = ck["args"]
+
+    if is_shack:
+        preprocess = {
+            "kind": "shack_image",
+            "center": False,
+            "note": "固定微透镜晶格，严禁整幅质心归中；x = raw / img_scale，裁剪到 [0,1]",
+            "u8_scale": 255.0,
+            "u16_scale": 65535.0,
+            "clip01": True,
+        }
+    else:
+        iscale = sa.get("img_scale", 255.0)
+        preprocess = {
+            "kind": "slope_psf",
+            "divisor": (255.0 if not isinstance(iscale, (int, float)) else float(iscale)),
+            "img_scale_raw": iscale,
+            "center": (False if sa.get("no_center", False) else True),
+            "center_thr": float(sa.get("center_thr", 0.05)),
+            "note": "需与 deploy/tensorrt_infer.cpp 中 NORMALIZE_* 常量一致（仅作用于 8-bit PSF 模型）",
+        }
+    sidecar = {
+        "model_name": getattr(args, "_model_name", None),
+        "engine": os.path.abspath(args.out),
+        "onnx": os.path.abspath(args.onnx),
+        "input_shape": shape_tuple(args.input_shape),
+        "output_shape": getattr(args, "_out_shape", None),
+        "bindings": {"input": "input", "output": "output"},
+        "cpp_model_kind": 1 if is_shack else 0,
+        "preprocess": preprocess,
+        "geometry": {
+            "num_subap": mkwargs.get("num_subap"),
+            "cell_px": mkwargs.get("cell_px"),
+            "outer_radius": mkwargs.get("outer_radius"),
+            "image_size": (shape_tuple(args.input_shape)[2]
+                           if len(shape_tuple(args.input_shape)) == 4 else None),
+        },
+    }
+    path = os.path.splitext(args.out)[0] + ".config.json"
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(sidecar, f, indent=2, ensure_ascii=False)
+    print(f">>> 预处理配置 sidecar: {path}")
 
 
 def build(args, trtexec):
@@ -209,17 +381,23 @@ def build(args, trtexec):
 def parse_dump_output(text, tensor_name, count):
     """从 trtexec --dumpOutput 的输出里取出某个输出张量的前 count 个数值。
 
-    输出格式随 TensorRT 版本略有差异，这里只接受「整行都是数字」的行，
-    解析不出来时返回 None，由调用方提示手动检查。
+    按单词边界匹配张量名（避免误匹配 input 中的子串或其他张量），只接受整行数字。
     """
     lines = text.splitlines()
     collecting = False
     vals = []
+    pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(tensor_name) + r"(?![A-Za-z0-9_])")
     for line in lines:
         body = LOG_PREFIX.sub("", line).strip()
-        if tensor_name in line:
+        if not collecting and pat.search(body):
             collecting = True
             vals = []
+            # 同行冒号/等号后若直接跟数值也尝试解析
+            tail = re.split(r"[:=]", body, maxsplit=1)
+            if len(tail) == 2 and tail[1].strip():
+                toks = tail[1].split()
+                if all(FLOAT_TOKEN.match(t) for t in toks):
+                    vals.extend(float(t) for t in toks)
             continue
         if not collecting or not body:
             continue
@@ -236,22 +414,20 @@ def parse_dump_output(text, tensor_name, count):
 
 
 def verify(args, trtexec, net):
+    """用 trtexec 推理并对比 PyTorch 输出（校验网络图本身；C++ 端预处理不在 engine 内）。"""
     import torch
 
     shape = shape_tuple(args.input_shape)
     rng = np.random.default_rng(0)
-    # 模拟 8-bit 相机读数，再按部署端预处理缩放（x / NORMALIZE_DIVISOR，
-    # 见 deploy/tensorrt_infer.cpp）；网络输入域是 [0,1]
-    x = rng.random(shape).astype(np.float32) * 255.0
-    x_in = (x / 255.0).astype(np.float32)
+    x_in = rng.random(shape).astype(np.float32)      # 网络输入域 [0, 1]
 
     with torch.no_grad():
         ref = net(torch.from_numpy(x_in)).numpy()
 
+    keep_dir = None
     with tempfile.TemporaryDirectory() as tmp:
         x_in.tofile(os.path.join(tmp, "input.bin"))
-        # --loadInputs=<name>:<file> 按冒号切分，Windows 绝对路径里的盘符冒号
-        # （C:\...）会让 trtexec 把 "input:C" 当成张量名，所以切到临时目录只传文件名
+        # --loadInputs=<name>:<file> 按冒号切分，Windows 路径盘符冒号会导致歧义，故切到临时目录
         cmd = [os.path.abspath(trtexec),
                f"--loadEngine={os.path.abspath(args.out)}",
                "--loadInputs=input:input.bin",
@@ -263,30 +439,48 @@ def verify(args, trtexec, net):
         proc = subprocess.run(cmd, cwd=tmp, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True,
                               errors="replace")
+        got = parse_dump_output(proc.stdout, "output", int(ref.size))
+        if proc.returncode != 0 or got is None:
+            # 保留现场，避免提示用户在已删除的临时目录里执行命令
+            import shutil as _shutil
+            keep_dir = tempfile.mkdtemp(prefix="trtexec_verify_fail_")
+            _shutil.copy2(os.path.join(tmp, "input.bin"), os.path.join(keep_dir, "input.bin"))
+
     if proc.returncode != 0:
         print(proc.stdout[-4000:], file=sys.stderr)
-        raise SystemExit("!!! trtexec 推理失败")
-
-    got = parse_dump_output(proc.stdout, "output", int(ref.size))
+        raise SystemExit(f"!!! trtexec 推理失败（返回码 {proc.returncode}）；input.bin 保留在 {keep_dir}")
     if got is None:
-        print(">>> 未能从 trtexec --dumpOutput 输出中解析出 engine 结果，跳过数值比较")
-        print("    可手动执行下面命令查看 engine 输出（在 input.bin 所在目录）：")
-        print("    " + " ".join(cmd[:2]) + " --loadInputs=input:input.bin --dumpOutput")
-        return
+        print(proc.stdout[-3000:], file=sys.stderr)
+        print(f"!!! 未能从 --dumpOutput 解析出 output（共需 {ref.size} 个浮点数），校验失败", file=sys.stderr)
+        print(f"    复现：cd {keep_dir} && " + " ".join(cmd[:2])
+              + " --loadInputs=input:input.bin --dumpOutput", file=sys.stderr)
+        raise SystemExit(3)
 
     got = got.reshape(ref.shape)
     err = float(np.abs(ref - got).max())
     rel = err / (float(np.abs(ref).max()) + 1e-12)
     print(f">>> 校验：PyTorch {ref.shape} vs engine {got.shape}")
     print(f"    最大绝对误差 {err:.3e}，相对 {rel:.3e}（相对容差 {args.tolerance:.1e}）")
-    if rel > args.tolerance:
+    if rel > args.tolerance or not np.isfinite(rel):
         print("    !!! 误差超出容差：若用了 FP16 可先试不加 --fp16 对比")
-    else:
-        print("    一致 ✓")
+        raise SystemExit(2)
+    print("    一致 ✓")
 
 
 def main():
     args = parse_args()
+    resolve_paths_and_shape(args)
+
+    if args.export_only:
+        if not args.weights:
+            raise SystemExit("!!! --export_only 需要同时指定 --weights (.pth)")
+        if not os.path.exists(args.weights):
+            raise SystemExit(f"!!! 找不到权重: {args.weights}")
+        net = load_model(args)
+        export_onnx(net, args)
+        save_sidecar(args)
+        print(">>> --export_only 完成（未构建 engine）")
+        return
 
     trtexec = find_trtexec(args.trtexec)
     if trtexec is None:
@@ -306,6 +500,7 @@ def main():
 
     check_gpu()
     build(args, trtexec)
+    save_sidecar(args)
     if args.verify:
         if net is None:
             print(">>> 未提供 --weights，没有 PyTorch 参考值，跳过校验")

@@ -4,23 +4,16 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 // ===========================================================================
-// 预处理约定 —— 必须与训练侧 datasets/hartmann.py 保持一致
+// 预处理约定 —— 必须与训练侧 datasets/hartmann.py 保持一致（仅 kSlopes 模型）
 //
 //   训练侧：x = raw / img_scale            （默认 img_scale = 255）
 //   部署侧：x = raw / NORMALIZE_DIVISOR    （默认 255）
 //
-// 哈特曼网络内部不做任何预处理（见 models/hartmann.py），所以这两处必须相同，
-// 否则训练与部署的输入量级不一致，预测会完全失效。
-// 接口输入固定为 8-bit（unsigned char），所以这里固定 255。
-//
-// 质心归中（训练侧 datasets/hartmann.py 的 center_psf）：
-//   1. 阈值化强度加权质心，阈值 = CENTER_THR_RATIO * max
-//   2. 整幅图亚像素平移到图像中心 ((W-1)/2, (H-1)/2)，双线性重采样，
-//      越界抽头贡献 0（被推出画面的源像素丢弃，腾出的区域填 0）
-//   3. 在焦 / 离焦两个通道各自独立归中
-// 两端逐式对应，不要单方面修改其中一侧。
+//   质心归中（NORMALIZE_CENTER，两通道独立）只适用于光斑位置不固定的 PSF 斜率模型。
+//   Shack-Hartmann 子孔径阵列（kShackImage）晶格位置固定，推理时严禁质心归中！
 // ===========================================================================
 const float NORMALIZE_DIVISOR = 255.0f;   // 0 表示不缩放
 const bool  NORMALIZE_CENTER  = true;     // false 表示不做质心归中
@@ -30,12 +23,13 @@ const float CENTER_THR_RATIO  = 0.05f;    // 归中阈值比例
 TensorRTInfer::TensorRTInfer() {}
 
 TensorRTInfer::~TensorRTInfer() {
-    if (stream_) cudaStreamDestroy(stream_);
-    if (d_input_) cudaFree(d_input_);
-    if (d_output_) cudaFree(d_output_);
+    // 先释放 TRT 对象，再释放 CUDA 显存与流
     if (context_) context_->destroy();
     if (engine_) engine_->destroy();
     if (runtime_) runtime_->destroy();
+    if (d_input_) cudaFree(d_input_);
+    if (d_output_) cudaFree(d_output_);
+    if (stream_) cudaStreamDestroy(stream_);
 }
 
 namespace {
@@ -47,7 +41,7 @@ long long volume(const nvinfer1::Dims& d) {
 }
 
 // 阈值化强度加权质心 → 把光斑移到中心所需的位移 (dx, dy)。
-// 与训练侧 datasets/hartmann.py 的 centroid_xy 逐式对应。
+// 与训练侧 datasets/hartmann.py 的 centroid_xy 逐式对应（仅 kSlopes 使用）。
 void centroid_shift(const unsigned char* img, int h, int w,
                     float* dx, float* dy) {
     unsigned char vmax = 0;
@@ -74,6 +68,16 @@ void centroid_shift(const unsigned char* img, int h, int w,
 }  // namespace
 
 bool TensorRTInfer::loadEngine(const std::string& engine_path) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    // 若重复调用，先释放上次资源
+    if (context_) { context_->destroy(); context_ = nullptr; }
+    if (engine_) { engine_->destroy(); engine_ = nullptr; }
+    if (runtime_) { runtime_->destroy(); runtime_ = nullptr; }
+    if (d_input_) { cudaFree(d_input_); d_input_ = nullptr; }
+    if (d_output_) { cudaFree(d_output_); d_output_ = nullptr; }
+    if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+
     // 1. 读 engine 文件
     std::ifstream file(engine_path, std::ios::binary);
     if (!file.is_open()) {
@@ -83,8 +87,16 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     file.seekg(0, std::ios::end);
     const size_t size = static_cast<size_t>(file.tellg());
     file.seekg(0, std::ios::beg);
+    if (size == 0) {
+        printf("[TensorRT] empty engine file: %s\n", engine_path.c_str());
+        return false;
+    }
     std::vector<char> engine_data(size);
     file.read(engine_data.data(), static_cast<std::streamsize>(size));
+    if (!file) {
+        printf("[TensorRT] failed reading engine file: %s\n", engine_path.c_str());
+        return false;
+    }
     file.close();
 
     // 2. 反序列化
@@ -92,17 +104,23 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     if (!runtime_) return false;
     engine_ = runtime_->deserializeCudaEngine(engine_data.data(), size);
     if (!engine_) {
-        printf("[TensorRT] deserialize failed（engine 与当前 GPU / TRT 版本不匹配？）\n");
+        printf("[TensorRT] deserialize failed (engine 与当前 GPU / TRT 版本不匹配？)\n");
         return false;
     }
     context_ = engine_->createExecutionContext();
     if (!context_) return false;
 
     // 3. 定位 input / output 两个 binding
+    nb_bindings_ = engine_->getNbBindings();
     input_idx_ = engine_->getBindingIndex("input");
     output_idx_ = engine_->getBindingIndex("output");
-    if (input_idx_ < 0 || output_idx_ < 0) {
-        printf("[TensorRT] binding name not found! engine 需含 input / output 两个张量\\n");
+    if (input_idx_ < 0 || output_idx_ < 0 || input_idx_ >= nb_bindings_ ||
+        output_idx_ >= nb_bindings_ || input_idx_ == output_idx_) {
+        printf("[TensorRT] binding name not found! engine 需含 input / output 两个不同张量\n");
+        return false;
+    }
+    if (!engine_->bindingIsInput(input_idx_) || engine_->bindingIsInput(output_idx_)) {
+        printf("[TensorRT] binding 方向错误：input 必须为输入、output 必须为输出\n");
         return false;
     }
     input_name_ = "input";
@@ -110,37 +128,65 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     const nvinfer1::Dims input_dims = engine_->getBindingDimensions(input_idx_);
     const nvinfer1::Dims output_dims = engine_->getBindingDimensions(output_idx_);
 
-    if (input_dims.nbDims != 4 || output_dims.nbDims != 2) {
-        printf("[TensorRT] 维度不符：期望 input 4D / output 2D，实际 %dD / %dD\n",
-               input_dims.nbDims, output_dims.nbDims);
-        return false;
-    }
-    printf("[TensorRT] input dims: [%d, %d, %d, %d], output dims: [%d, %d]\n",
-           input_dims.d[0], input_dims.d[1], input_dims.d[2], input_dims.d[3],
-           output_dims.d[0], output_dims.d[1]);
-
-    // 4. 校验与 C 接口的约定：单样本、2 通道（在焦 + 离焦）输入，单样本输出，固定 shape。
-    //    preprocess 只填 2 个通道平面、infer 只取 1 个样本，形状不符必须拒绝：
-    //    C=1 会写越界，batch>1 会静默算错。
-    if (input_dims.d[0] != 1 || input_dims.d[1] != 2 ||
-        input_dims.d[2] <= 0 || input_dims.d[3] <= 0 ||
-        output_dims.d[0] != 1 || output_dims.d[1] <= 0) {
-        printf("[TensorRT] engine 形状与接口约定不符："
-               "需 input=[1,2,H,W]、output=[1,L]（固定 shape）\n");
-        return false;
+    // 4. 按形状识别模型类型并严格校验（拒绝动态 shape 的 -1 维、batch!=1、通道不符等）
+    bool is_slopes = false, is_shack = false;
+    if (input_dims.nbDims == 4 && output_dims.nbDims == 2) {
+        is_slopes = (input_dims.d[0] == 1 && input_dims.d[1] == 2 &&
+                     input_dims.d[2] > 0 && input_dims.d[3] > 0 &&
+                     output_dims.d[0] == 1 && output_dims.d[1] > 0);
+    } else if (input_dims.nbDims == 4 && output_dims.nbDims == 4) {
+        is_shack = (input_dims.d[0] == 1 && input_dims.d[1] == 1 &&
+                    input_dims.d[2] > 0 && input_dims.d[3] > 0 &&
+                    output_dims.d[0] == 1 && output_dims.d[1] == 1 &&
+                    output_dims.d[2] == input_dims.d[2] &&
+                    output_dims.d[3] == input_dims.d[3]);
     }
 
-    // 5. NCHW
+    if (is_slopes) {
+        kind_ = ModelKind::kSlopes;
+        printf("[TensorRT] kind=kSlopes  input dims: [%lld, %lld, %lld, %lld], output dims: [%lld, %lld]\n",
+               static_cast<long long>(input_dims.d[0]), static_cast<long long>(input_dims.d[1]),
+               static_cast<long long>(input_dims.d[2]), static_cast<long long>(input_dims.d[3]),
+               static_cast<long long>(output_dims.d[0]), static_cast<long long>(output_dims.d[1]));
+    } else if (is_shack) {
+        kind_ = ModelKind::kShackImage;
+        printf("[TensorRT] kind=kShackImage  input dims: [%lld, %lld, %lld, %lld], output dims: [%lld, %lld, %lld, %lld]\n",
+               static_cast<long long>(input_dims.d[0]), static_cast<long long>(input_dims.d[1]),
+               static_cast<long long>(input_dims.d[2]), static_cast<long long>(input_dims.d[3]),
+               static_cast<long long>(output_dims.d[0]), static_cast<long long>(output_dims.d[1]),
+               static_cast<long long>(output_dims.d[2]), static_cast<long long>(output_dims.d[3]));
+    } else {
+        printf("[TensorRT] engine 形状与接口约定不符：实际 input %dD [%lld,%lld,%lld,%lld] / output %dD\n",
+               input_dims.nbDims,
+               input_dims.nbDims > 0 ? static_cast<long long>(input_dims.d[0]) : -1LL,
+               input_dims.nbDims > 1 ? static_cast<long long>(input_dims.d[1]) : -1LL,
+               input_dims.nbDims > 2 ? static_cast<long long>(input_dims.d[2]) : -1LL,
+               input_dims.nbDims > 3 ? static_cast<long long>(input_dims.d[3]) : -1LL,
+               output_dims.nbDims);
+        printf("          支持两种固定 shape：kSlopes input=[1,2,H,W] output=[1,L]；"
+               "kShackImage input=[1,1,H,W] output=[1,1,H,W]\n");
+        return false;
+    }
+
+    // 5. NCHW 尺寸与显存上限保护
+    const long long in_vol = volume(input_dims);
+    const long long out_vol = volume(output_dims);
+    if (in_vol <= 0 || out_vol <= 0 ||
+        in_vol > std::numeric_limits<int>::max() ||
+        out_vol > std::numeric_limits<int>::max()) {
+        printf("[TensorRT] tensor volume overflow\n");
+        return false;
+    }
     input_channels_ = input_dims.d[1];
     input_h_ = input_dims.d[2];
     input_w_ = input_dims.d[3];
-    input_size_ = static_cast<int>(volume(input_dims));
-    output_size_ = static_cast<int>(volume(output_dims));
+    input_size_ = static_cast<int>(in_vol);
+    output_size_ = static_cast<int>(out_vol);
     input_host_.resize(input_size_);
 
     // 6. 分配显存与流
-    if (cudaMalloc(&d_input_, input_size_ * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_output_, output_size_ * sizeof(float)) != cudaSuccess) {
+    if (cudaMalloc(&d_input_, static_cast<size_t>(input_size_) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_output_, static_cast<size_t>(output_size_) * sizeof(float)) != cudaSuccess) {
         printf("[TensorRT] cudaMalloc failed\n");
         return false;
     }
@@ -148,7 +194,6 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
         printf("[TensorRT] cudaStreamCreate failed\n");
         return false;
     }
-
 
     return true;
 }
@@ -208,34 +253,92 @@ void TensorRTInfer::preprocess(const unsigned char* img_if,
     }
 }
 
-bool TensorRTInfer::infer(const unsigned char* img_if,
-                          const unsigned char* img_podf,
-                          std::vector<float>& slopes) {
-    if (!context_) return false;
+template <typename T>
+void TensorRTInfer::scale_image_to_float(const T* src, float scale, bool clip01,
+                                         float* dst) const {
+    const int n = input_h_ * input_w_;
+    // 显式不做质心归中：微透镜阵列每个格子对应固定子孔径
+    const float inv = (scale > 0.0f) ? (1.0f / scale) : 1.0f;
+    for (int i = 0; i < n; ++i) {
+        float v = static_cast<float>(src[i]) * inv;
+        if (clip01) {
+            if (v < 0.0f) v = 0.0f;
+            else if (v > 1.0f) v = 1.0f;
+        }
+        dst[i] = v;
+    }
+}
 
-    // 1. 预处理（纯 CPU）
-    preprocess(img_if, img_podf, input_host_.data());
+bool TensorRTInfer::runPipeline(std::vector<float>& out) {
+    if (!context_ || !d_input_ || !d_output_ || stream_ == nullptr)
+        return false;
 
-    // 2. CPU -> GPU
+    // 1. CPU -> GPU
     if (cudaMemcpyAsync(d_input_, input_host_.data(),
-                        input_size_ * sizeof(float),
+                        static_cast<size_t>(input_size_) * sizeof(float),
                         cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return false;
 
-    // 3. 推理
-    void* bindings[2] = {nullptr, nullptr};
-    bindings[input_idx_] = d_input_;
-    bindings[output_idx_] = d_output_;
-    if (!context_->enqueueV2(bindings, stream_, nullptr)) return false;
+    // 2. 推理（按 engine binding 数量分配指针数组，兼容非 0/1 索引顺序）
+    std::vector<void*> bindings(static_cast<size_t>(nb_bindings_), nullptr);
+    bindings[static_cast<size_t>(input_idx_)] = d_input_;
+    bindings[static_cast<size_t>(output_idx_)] = d_output_;
+    if (!context_->enqueueV2(bindings.data(), stream_, nullptr)) return false;
 
-    // 4. GPU -> CPU
-    slopes.resize(output_size_);
-    if (cudaMemcpyAsync(slopes.data(), d_output_,
-                        output_size_ * sizeof(float),
+    // 3. GPU -> CPU + 同步
+    out.resize(output_size_);
+    if (cudaMemcpyAsync(out.data(), d_output_,
+                        static_cast<size_t>(output_size_) * sizeof(float),
                         cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
         return false;
 
-    // 5. 同步
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     return true;
+}
+
+bool TensorRTInfer::infer(const unsigned char* img_if,
+                          const unsigned char* img_podf,
+                          std::vector<float>& slopes) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!img_if || !img_podf) return false;
+    if (kind_ != ModelKind::kSlopes) {
+        printf("[TensorRT] infer() 仅支持 kSlopes 模型；当前 engine 是 Shack 图像模型，请用 inferImage/inferImage16\n");
+        return false;
+    }
+    if (!context_) return false;
+
+    preprocess(img_if, img_podf, input_host_.data());
+    return runPipeline(slopes);
+}
+
+bool TensorRTInfer::inferImage(const unsigned char* img,
+                               std::vector<float>& out_img,
+                               float img_scale, bool clip01) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!img) return false;
+    if (kind_ != ModelKind::kShackImage) {
+        printf("[TensorRT] inferImage() 仅支持 kShackImage 模型；当前 engine 是斜率模型，请用 infer()\n");
+        return false;
+    }
+    if (!context_) return false;
+
+    const float scale = (img_scale > 0.0f) ? img_scale : 255.0f;
+    scale_image_to_float(img, scale, clip01, input_host_.data());
+    return runPipeline(out_img);
+}
+
+bool TensorRTInfer::inferImage16(const unsigned short* img,
+                                 std::vector<float>& out_img,
+                                 float img_scale, bool clip01) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!img) return false;
+    if (kind_ != ModelKind::kShackImage) {
+        printf("[TensorRT] inferImage16() 仅支持 kShackImage 模型；当前 engine 是斜率模型，请用 infer()\n");
+        return false;
+    }
+    if (!context_) return false;
+
+    const float scale = (img_scale > 0.0f) ? img_scale : 65535.0f;
+    scale_image_to_float(img, scale, clip01, input_host_.data());
+    return runPipeline(out_img);
 }

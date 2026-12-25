@@ -88,9 +88,12 @@ def mode_breakdown(per_mode, mode_n):
 
 
 def slope_metrics(pred, target):
-    """斜率层面的相对误差与余弦相似度。"""
-    p = np.asarray(pred, dtype=np.float64).reshape(-1, 148, 2)
-    t = np.asarray(target, dtype=np.float64).reshape(-1, 148, 2)
+    """斜率层面的相对误差与余弦相似度（子孔径数按输入形状自动推断）。"""
+    p = np.asarray(pred, dtype=np.float64)
+    t = np.asarray(target, dtype=np.float64)
+    n_sub = p.shape[1] if (p.ndim >= 2 and p.shape[-1] == 2 and p.ndim == 3) else p.shape[-1] // 2
+    p = p.reshape(-1, n_sub, 2)
+    t = t.reshape(-1, n_sub, 2)
     rel = float(np.linalg.norm(p - t) / (np.linalg.norm(t) + 1e-12))
     cos = float((p * t).sum() / (np.linalg.norm(p) * np.linalg.norm(t) + 1e-12))
     return rel, cos
