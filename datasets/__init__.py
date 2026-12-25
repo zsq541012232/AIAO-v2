@@ -7,14 +7,23 @@
 """
 import importlib
 
-from .hartmann import (HartmannDataset, HartmannSimDataset, center_psf,
-                       centroid_xy, get_indices_from_dir,
-                       load_slope_labels, split_dataset as split_hartmann_dataset)
+from .hartmann import (HartmannDataset, HartmannSimDataset, ZernikeLabeledSlopeDataset,
+                       center_psf, centroid_xy, find_labeled_hartmann_indices,
+                       get_indices_from_dir, load_slope_labels,
+                       load_zernike_vector_full,
+                       split_dataset as split_hartmann_dataset,
+                       split_real_label_indices)
 from .simulate import (TurbulencePhaseScreen, compute_slope_labels,
                        make_simulated_dataset)
 from .zernike import (Log1pTransform, ZernikeDataset,
                       get_indices_from_dir as get_zernike_indices,
                       load_zernike_coeffs, split_dataset as split_zernike_dataset)
+
+from .ao_loop import (AOClosedLoopConfig, AOLoopSimulator, AOLoopTorchDataset,
+                      REGIME_LABEL_ZH, REGIME_NAMES,
+                      export_synthetic_real_zernike_dataset)
+# 向后兼容别名
+AOLoopConfig = AOClosedLoopConfig
 
 # 惰性加载 shack / shack_sim：避免 `python -m datasets.shack` 时因子模块已在包初始化中导入
 # 而触发 runpy 的 RuntimeWarning；对 `from datasets import ShackSimDataset` 等导入方式透明。
@@ -343,7 +352,11 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
 
 
 __all__ = [
-    "HartmannDataset", "HartmannSimDataset", "load_slope_labels",
+    "HartmannDataset", "HartmannSimDataset", "ZernikeLabeledSlopeDataset",
+    "find_labeled_hartmann_indices", "split_real_label_indices", "load_zernike_vector_full",
+    "AOLoopSimulator", "AOLoopConfig", "AOLoopTorchDataset", "AOClosedLoopConfig",
+    "REGIME_NAMES", "REGIME_LABEL_ZH", "export_synthetic_real_zernike_dataset",
+    "load_slope_labels",
     "center_psf", "centroid_xy",
     "ZernikeDataset", "Log1pTransform",
     "load_zernike_coeffs", "split_zernike_dataset", "split_hartmann_dataset",

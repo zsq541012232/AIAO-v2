@@ -46,11 +46,15 @@ def _find_image(data_dir, prefix, idx):
 
 
 def _read_gray_float(path, img_scale=255.0):
-    """读灰度图 → float32 [H, W]，值域 raw / img_scale（不做压缩变换）。"""
-    a = np.asarray(Image.open(path).convert("L"), dtype=np.float32)
-    if img_scale:
-        a = a / np.float32(img_scale)
-    return a
+    """读灰度图 → float32 [H, W]，值域 raw / img_scale（不做压缩变换，保留原始位深）。
+
+    16-bit PNG 必须保留 uint16 原始读数再除以 `img_scale`（如 65535），
+    不能先 `convert("L")`（会把 >255 的亮部直接截断成 255）。
+    """
+    from .shack import read_gray_scaled
+    scale = img_scale if img_scale is not None else 255.0
+    out, _ = read_gray_scaled(path, img_scale=scale, clip=False)
+    return out
 
 
 def centroid_xy(img, thr_ratio=0.05):
@@ -124,6 +128,165 @@ def get_indices_from_dir(data_dir):
     files = glob.glob(os.path.join(data_dir, "HSSlop*.txt"))
     return [int(os.path.basename(f).replace("HSSlop", "").replace(".txt", ""))
             for f in files]
+
+
+def load_zernike_vector_full(filepath):
+    """读取 txt 中全部非空行系数（不做 `[:num_modes]` 截断，避免误删最后一个高阶模态）。"""
+    with open(filepath, "r", encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+    return np.asarray([float(ln) for ln in lines], dtype=np.float64)
+
+
+def _image_exists(data_dir, prefix, idx):
+    return any(os.path.exists(os.path.join(data_dir, f"{prefix}{idx}{ext}"))
+               for ext in IMG_EXTS)
+
+
+def find_labeled_hartmann_indices(data_dir, prefixes=("IFimg", "DFimg"), label_mode="auto"):
+    """扫描目录中可用于 PSF→斜率训练的真实样本索引。
+
+    标签支持 `HSSlop{idx}.txt`（直接斜率）或 `ZerCof{idx}.txt`（Zernike 系数换算斜率）。
+    label_mode: "auto"（有斜率优先斜率，否则用 ZerCof）/ "slope" / "zernike"。
+    """
+    if label_mode not in ("auto", "slope", "zernike"):
+        raise ValueError(f"未知 label_mode '{label_mode}'，可选 auto / slope / zernike")
+    cand = set()
+    if label_mode in ("auto", "slope"):
+        cand |= set(get_indices_from_dir(data_dir))
+    if label_mode in ("auto", "zernike"):
+        cand |= {int(os.path.basename(p).replace("ZerCof", "").replace(".txt", ""))
+                 for p in glob.glob(os.path.join(data_dir, "ZerCof*.txt"))}
+    out = []
+    for idx in sorted(cand):
+        hs = os.path.exists(os.path.join(data_dir, f"HSSlop{idx}.txt"))
+        zc = os.path.exists(os.path.join(data_dir, f"ZerCof{idx}.txt"))
+        has_lab = (hs or zc) if label_mode == "auto" else (hs if label_mode == "slope" else zc)
+        if has_lab and all(_image_exists(data_dir, p, idx) for p in prefixes):
+            out.append(idx)
+    return out
+
+
+def split_real_label_indices(data_dir, prefixes=("IFimg", "DFimg"), label_mode="auto",
+                             test_size=0.15, val_size=0.15, seed=42, num_modes_basis=36):
+    """按真实标签文件索引切分互不重叠的 train/val/test（小数据集也保证三者非空）。"""
+    indices = find_labeled_hartmann_indices(data_dir, prefixes, label_mode)
+    n = len(indices)
+    if n < 3:
+        raise FileNotFoundError(
+            f"{data_dir} 下可用于 PSF→斜率的真实样本不足 3 个（找到 {n} 个；"
+            f"需 IFimg/DFimg 图像 + HSSlop*.txt 或 ZerCof*.txt 标签）")
+    perm = np.random.default_rng(seed).permutation(n).tolist()
+    nv = max(1, int(round(n * val_size))) if val_size and val_size > 0 else 0
+    nt = max(1, int(round(n * test_size))) if test_size and test_size > 0 else 0
+    if nv + nt >= n:
+        nv = max(1, min(nv, n - 2))
+        nt = max(1, min(nt, n - 1 - nv))
+    tr = [indices[i] for i in perm[nt + nv:]]
+    va = [indices[i] for i in perm[:nv]]
+    te = [indices[i] for i in perm[nv:nv + nt]]
+    return tr, va, te
+
+
+class ZernikeLabeledSlopeDataset(Dataset):
+    """PSF→斜率任务的真实微调数据集：支持 `ZerCof` 系数或 `HSSlop` 斜率标签。
+
+    `ZerCof` 换算流程：
+        vals → 乘单位系数（wave: 1；rad: 1/(2π)）→ 乘 `z_scale`（例如把 μm 换算成 waves）
+        → 放到基矩阵系数向量的对应位置（`z_piston` 决定首元素是否对应基中的 piston）
+        → 去掉 piston（恒不产生斜率）并按 `exclude_tilt` 去掉 tip/tilt（默认去掉：
+          与输入端 `center_psf` 归中消除整体倾斜可观测性一致，避免标签含不可观测公共斜率）
+        → `slopes = c @ basis.G.T`（精确子孔径平均相位梯度）。
+
+    Args:
+        basis: 已构建好的 `ZernikeSlopeBasis`（`len(basis.coords)` 必须等于 num_subap）
+        z_piston: "auto"（文件长度 == 基模态数 K 则含 piston；否则按不含 piston 从索引 1 对齐）/
+                  "with"（首元素为 piston，从索引 0 放）/ "without"（从索引 1 放）
+        z_unit:   "wave"（系数单位 λ，与仿真一致）或 "rad"（系数为相位弧度，除以 2π 转 waves）
+        z_scale:  额外线性比例系数（在换算为 waves 之后再乘）
+    """
+
+    def __init__(self, data_dir, indices, basis, prefixes=("IFimg", "DFimg"),
+                 num_subap=148, image_size=None, img_scale=255.0, center=True,
+                 center_thr=0.05, label_mode="auto", z_unit="wave", z_scale=1.0,
+                 z_piston="auto", exclude_tilt=True):
+        import math
+        if num_subap != len(basis.coords):
+            raise ValueError(f"num_subap={num_subap} 与 basis 子孔径数 {len(basis.coords)} 不一致")
+        if z_unit not in ("wave", "rad"):
+            raise ValueError(f"z_unit 仅支持 'wave' 或 'rad'，收到 {z_unit}")
+        if z_piston not in ("auto", "with", "without"):
+            raise ValueError(f"z_piston 仅支持 auto / with / without，收到 {z_piston}")
+
+        self.data_dir = data_dir
+        self.indices = list(indices)
+        self.prefixes = list(prefixes)
+        self.num_subap = int(num_subap)
+        self.image_size = image_size
+        self.img_scale = img_scale
+        self.center = center
+        self.center_thr = center_thr
+        self.label_mode = label_mode
+
+        K = basis.G.shape[1]
+        unit_factor = 1.0 if z_unit == "wave" else (1.0 / (2.0 * math.pi))
+        n = len(self.indices)
+        self.slopes_all = np.zeros((n, 2 * num_subap), dtype=np.float32)
+        self.coefs = np.zeros((n, K), dtype=np.float32)
+        self.label_kinds = []
+
+        for i, file_idx in enumerate(self.indices):
+            hs_path = os.path.join(data_dir, f"HSSlop{file_idx}.txt")
+            zc_path = os.path.join(data_dir, f"ZerCof{file_idx}.txt")
+            use_slope = (label_mode == "slope") or (label_mode == "auto" and os.path.exists(hs_path))
+            if use_slope:
+                if not os.path.exists(hs_path):
+                    raise FileNotFoundError(f"缺少斜率标签: {hs_path}")
+                s = load_slope_labels(hs_path, num_subap).astype(np.float64)
+                self.slopes_all[i] = s
+                self.coefs[i] = basis.coefs_from_slopes(s).astype(np.float32)
+                self.label_kinds.append("slope")
+            else:
+                if not os.path.exists(zc_path):
+                    raise FileNotFoundError(f"缺少 Zernike 标签: {zc_path}")
+                vals = load_zernike_vector_full(zc_path)
+                m = len(vals)
+                if z_piston == "with":
+                    off = 0
+                elif z_piston == "without":
+                    off = 1
+                else:
+                    off = 0 if m == K else 1
+                if off + m > K:
+                    raise ValueError(
+                        f"{zc_path}: 文件有 {m} 个系数、起始索引 {off}，超出当前 Zernike 基模态总数 K={K}。"
+                        f"请增大 --z_nmax（使 (n_max+1)(n_max+2)/2 >= {off+m}）或检查 --z_piston 设置。")
+                c = np.zeros(K, dtype=np.float64)
+                c[off:off + m] = vals * unit_factor * float(z_scale)
+                c[basis.mode_n == 0] = 0.0
+                if exclude_tilt:
+                    c[basis.mode_n == 1] = 0.0
+                self.coefs[i] = c.astype(np.float32)
+                self.slopes_all[i] = basis.slopes_from_coefs(c).astype(np.float32)
+                self.label_kinds.append("zernike")
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx):
+        file_idx = self.indices[idx]
+        chans = []
+        for prefix in self.prefixes:
+            img = _read_gray_float(_find_image(self.data_dir, prefix, file_idx),
+                                   self.img_scale)
+            if self.image_size is not None and img.shape[0] != self.image_size:
+                img = np.asarray(
+                    Image.fromarray(img).resize((self.image_size, self.image_size),
+                                                Image.BILINEAR), dtype=np.float32)
+            if self.center:
+                img = center_psf(img, self.center_thr)
+            chans.append(img)
+        img_tensor = torch.from_numpy(np.stack(chans, axis=0))
+        return img_tensor, torch.from_numpy(self.slopes_all[idx])
 
 
 def split_dataset(data_dir, test_size=0.1, val_size=0.1):

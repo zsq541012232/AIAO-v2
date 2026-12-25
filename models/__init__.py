@@ -8,7 +8,8 @@
 from .blocks import CBAM, ConvBNAct, DoubleConv, Down, DownRes, ResBlock, Up
 from .hartmann import HartmannFFNet
 from .hartmann_geometry import build_circular_subap_coords, grid_spacing_from_coords
-from .losses import ShackRestoreLoss, SlopeLoss
+from .losses import (ShackRestoreLoss, SlopeLoss, WeightedSlopeLoss,
+                     slope_loss_per_sample)
 from .shack import ShackRestoreNet
 from .zernike import ZernikeNet, ZernikeUNet
 
@@ -41,6 +42,6 @@ __all__ = [
     "CBAM", "ConvBNAct", "DoubleConv", "Down", "DownRes", "ResBlock", "Up",
     "HartmannFFNet", "ShackRestoreNet", "ZernikeNet", "ZernikeUNet",
     "build_circular_subap_coords", "grid_spacing_from_coords",
-    "SlopeLoss", "ShackRestoreLoss",
+    "SlopeLoss", "WeightedSlopeLoss", "slope_loss_per_sample", "ShackRestoreLoss",
     "build_model", "list_models",
 ]

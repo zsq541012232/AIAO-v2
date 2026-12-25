@@ -39,22 +39,43 @@ class ZernikeSlopeBasis:
 
         px = X[0, 1] - X[0, 0]
         # 每个模式在每个子孔径内的平均梯度（rad / 单位长度）
-        G = np.zeros((2 * len(self.coords), modes.shape[0]), dtype=np.float64)
+        # 先把 K 个模式的梯度算一次，再对各子孔径掩膜求均值（与逐孔径重算 np.gradient 完全等价）
+        n_modes = modes.shape[0]
+        phi_modes = modes.astype(np.float64) * (2 * math.pi)
+        gx_all = np.stack([np.gradient(phi_modes[k], px, axis=1).ravel() for k in range(n_modes)])
+        gy_all = np.stack([np.gradient(phi_modes[k], px, axis=0).ravel() for k in range(n_modes)])
+        G = np.zeros((2 * len(self.coords), n_modes), dtype=np.float64)
         for i, (cx, cy) in enumerate(self.coords):
             m = ((X - cx) ** 2 + (Y - cy) ** 2) <= self.sub_radius ** 2
-            if not m.any():
-                j = np.argmin((X - cx) ** 2 + (Y - cy) ** 2)
-                sel = (np.array([j // image_size]), np.array([j % image_size]))
+            if m.any():
+                idx = np.flatnonzero(m.ravel())
             else:
-                sel = m
-            for k in range(modes.shape[0]):
-                phi = modes[k].astype(np.float64) * (2 * math.pi)
-                gx = np.gradient(phi, px, axis=1)
-                gy = np.gradient(phi, px, axis=0)
-                G[2 * i, k] = gx[sel].mean()
-                G[2 * i + 1, k] = gy[sel].mean()
+                d2 = (X - cx) ** 2 + (Y - cy) ** 2
+                idx = np.array([int(np.argmin(d2.ravel()))])
+            G[2 * i] = gx_all[:, idx].mean(axis=1)
+            G[2 * i + 1] = gy_all[:, idx].mean(axis=1)
         self.G = G
         self.G_pinv = np.linalg.pinv(G)
+
+    def slopes_from_coefs(self, coefs):
+        """由 Zernike 系数（波长 λ 单位）正向合成子孔径平均斜率 [B, 2N]。
+
+        与 `compute_slope_labels` 完全等价（`G` 即各模态单位系数的子孔径平均梯度），
+        可用于把真实 `ZerCof` 标签换算成 PSF→斜率网络的监督标签。
+        """
+        c = np.asarray(coefs, dtype=np.float64)
+        c = c.reshape(1, -1) if c.ndim == 1 else c
+        s = c @ self.G.T
+        return s[0] if np.asarray(coefs).ndim == 1 else s
+
+    def modal_reconstructor(self, mode_mask):
+        """给定允许校正的模态掩膜 [K]（bool），返回由斜率直接估计可控模态系数的矩阵 [B_c, 2N]。
+
+        闭环控制中只对变形镜可控模态求指令，避免把不可控高阶模态的噪声反馈进 DM。
+        """
+        mask = np.asarray(mode_mask, dtype=bool)
+        cols = np.flatnonzero(mask)
+        return np.linalg.pinv(self.G[:, cols]).astype(np.float64), cols
 
     def modes_grid(self):
         """[K, H, W] Zernike 模式（峰值-归一化定义与 `simulate.py` 一致，光瞳半径 = 1.0）。"""

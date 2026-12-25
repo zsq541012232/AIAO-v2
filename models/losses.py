@@ -32,6 +32,67 @@ class SlopeLoss(nn.Module):
         return reg + self.cos_w * (1.0 - cos.mean())
 
 
+def slope_loss_per_sample(pred, target, num_subap=148, cos_w=0.05, rel_w=0.0):
+    """逐样本斜率损失（未跨 batch 求均值）：MSE + 余弦项 + 可选相对 L2 项。
+
+    当 `rel_w=0` 时对 batch 取平均后与 `SlopeLoss` 完全一致。
+    `rel_w * ||s-t||²/(||t||²+eps)` 为逐样本相对误差平方，防止大斜率（如行程饱和）样本
+    在全局 MSE 中淹没小残余（如部分校正收敛态）的梯度，对小残余方向/相对精度更友好。
+    """
+    reg = ((pred - target) ** 2).mean(dim=-1)
+    p = pred.view(-1, num_subap, 2)
+    t = target.view(-1, num_subap, 2)
+    cos = F.cosine_similarity(p, t, dim=-1, eps=1e-8)
+    out = reg + float(cos_w) * (1.0 - cos.mean(dim=-1))
+    if rel_w:
+        t2 = (t ** 2).mean(dim=(-2, -1))
+        out = out + float(rel_w) * (reg / (t2 + 1e-4))
+    return out
+
+
+class WeightedSlopeLoss(nn.Module):
+    """支持逐样本权重（或默认等权）的斜率损失，`rel_w=0, modal_w=0` 时公式与 `SlopeLoss` 对齐。
+
+    额外可选 `modal_w` 可控模态一致性损失：
+        L_modal_i = mean_c((u_hat - u_true)^2) / (mean_c(u_true^2) + eps)
+        其中 u = slopes @ R_recon^T（R_recon: [N_ctrl, 2N]，只对 DM 可控 Zernike 模态重构）。
+    闭环控制律只对可控模态斜率子空间做积分反馈。该可选线性重构损失用于额外约束
+    可控模态空间中的预测偏差；默认 `modal_w=0` 关闭（消融中对闭环收敛改善不显著），
+    需要增强模态子空间一致性时可自行调大。
+
+    Args:
+        recon_matrix: 可控模态最小二乘重构矩阵 [N_ctrl, 2N]（`ZernikeSlopeBasis.modal_reconstructor` 的输出）。
+    """
+
+    def __init__(self, num_subap=148, cos_w=0.05, rel_w=0.0, modal_w=0.0, recon_matrix=None):
+        super().__init__()
+        self.num_subap = int(num_subap)
+        self.cos_w = float(cos_w)
+        self.rel_w = float(rel_w)
+        self.modal_w = float(modal_w)
+        if recon_matrix is not None:
+            R = torch.as_tensor(np.asarray(recon_matrix), dtype=torch.float32)
+            if R.ndim != 2 or R.shape[1] != 2 * self.num_subap:
+                raise ValueError(f"recon_matrix 应为 [N_ctrl, {2*self.num_subap}]，实际 {tuple(R.shape)}")
+        else:
+            R = torch.empty(0, 2 * self.num_subap, dtype=torch.float32)
+        self.register_buffer("recon_matrix", R, persistent=False)
+
+    def forward(self, pred, target, sample_weight=None):
+        per = slope_loss_per_sample(pred, target, self.num_subap, self.cos_w, self.rel_w)
+        if self.modal_w != 0.0 and self.recon_matrix.numel() > 0:
+            uh = pred @ self.recon_matrix.t()
+            ut = target @ self.recon_matrix.t()
+            mse_u = ((uh - ut) ** 2).mean(dim=-1)
+            ref_u2 = (ut ** 2).mean(dim=-1)
+            per_modal = mse_u / (ref_u2 + 1e-4)
+            per = per + self.modal_w * per_modal
+        if sample_weight is None:
+            return per.mean()
+        w = sample_weight.to(device=pred.device, dtype=pred.dtype).reshape(-1)
+        return (per * w).sum() / w.sum().clamp(min=1e-8)
+
+
 class ShackRestoreLoss(nn.Module):
     """哈特曼子孔径阵列去噪与补全损失（像素 + 光通量 + 可微质心）。
 

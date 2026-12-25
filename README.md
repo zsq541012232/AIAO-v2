@@ -29,17 +29,20 @@ AIAO/
 │   ├── hartmann.py             HartmannFFNet（PSF → 148×2 斜率）
 │   ├── hartmann_geometry.py    148 点井字网格裁圆几何 + 像素晶格布局
 │   ├── shack.py                ShackRestoreNet（整幅图 → 整幅图，含固定格掩膜）
-│   └── losses.py               SlopeLoss / ShackRestoreLoss（Zernike 任务用 nn.MSELoss）
+│   ├── ao_safety.py            L2-SP 抗遗忘正则、主机侧指令限幅保护器、模型在环闭环 rollout 基准
+│   └── losses.py               SlopeLoss / WeightedSlopeLoss / ShackRestoreLoss
 ├── datasets/                   数据
 │   ├── __init__.py             build_dataloaders 工厂（sim / cache / real 切分与复现）
 │   ├── zernike.py              ZernikeDataset
-│   ├── hartmann.py             HartmannDataset（实测）/ HartmannSimDataset
+│   ├── hartmann.py             HartmannDataset / ZernikeLabeledSlopeDataset（支持 ZerCof→斜率）
 │   ├── simulate.py             湍流相位屏 → PSF → 斜率标签仿真
+│   ├── ao_loop.py              AO 闭环仿真器（DM 相位/串扰/行程饱和/windup + 6 类闭环状态 + 相机域随机化）
 │   ├── shack_sim.py            强闪烁哈特曼整幅图仿真（BPM + 散粒/读出噪声 + 缺失标签）
 │   └── shack.py                shack 数据集：在线仿真 / memmap 缓存 / 真实帧 / 成对微调 / 噪声标定
 ├── metrics/                    评估与统一可视化
-│   ├── wavefront.py            ZernikeSlopeBasis（含 coefs_from_slopes / wavefront_map）/ 多源斜率波前反演误差
+│   ├── wavefront.py            ZernikeSlopeBasis（coefs_from_slopes / slopes_from_coefs / modal_reconstructor）与波前误差尺
 │   ├── shack.py                ShackGeometry / PSNR / SSIM / COG 质心 RMSE / 波前残差 / 无标签统计
+│   ├── transfer_viz.py         仿真预训练→真实迁移实验专属图件（遗忘热力图/在环闭环曲线/危险状态矢量对比）
 │   └── viz.py                  统一绘图模块：公共原语 + 公共斜率/Zernike 图件 + Shack 专属图件 + PSF→斜率专属图件（分层解耦）
 ├── deploy/                     TensorRT 部署（C++ / DLL，TensorRT 8.6.1）
 │   ├── model_api.h             纯 C 接口（斜率 + Shack 图像 U8/U16）
@@ -52,6 +55,7 @@ AIAO/
 │   └── README.md               部署说明
 ├── analysis_common.py          分析脚本公共工程辅助（读权重/批量推理/参数解析/代表样本挑选/JSON）
 ├── train.py                    统一训练入口（--task）
+├── train_transfer.py           PSF→斜率真实设备迁移入口（--stage pretrain/finetune/all，抗遗忘回放+L2-SP）
 ├── test.py                     统一批量测试入口（--task；绘图委托给 metrics/viz.py）
 ├── analyze_shack.py            Shack 图像去噪补全任务专属实验分析与展示图脚本（独立使用）
 └── analyze_hartmann.py         PSF→子孔径斜率反演任务专属实验分析与展示图脚本（独立使用）
@@ -253,6 +257,100 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用，详见 [`dep
 分解口径：`tilt (n=1)` / `低阶 (n=2,3)` / `中阶 (n=4,5)` / `高阶 (n=6,7)`。
 `wavefront_rms` 的总残差是**样本平均**，与 `mode_breakdown` 的 `total`
 （逐模态 RMS 平方和）口径不同，后者仅用于观察误差分布。
+
+---
+
+## AO 真实设备迁移：闭环仿真预训练 → 真实数据微调（`hartmann` PSF→斜率专属）
+
+### 1. 为什么必须做「闭环过程预训练 + 防遗忘微调」
+
+如果只用真实静态采集的「畸变图像对 + Zernike 系数（`ZerCof`）」训练模型，模型见过的输入只覆盖**开环/静态畸变**。
+一旦把它放进真实 AO 闭环驱动变形镜（DM），它会在迭代过程中看到训练集里从未出现过的观测：
+
+- **部分校正收敛态**：残余像差逐渐变小，PSF 趋近衍射极限，斜率幅值随之变小；
+- **过校正 / 振荡态**：回路积分增益偏大或 DM 标定偏差使部分模态**相位被加过头、斜率符号反转**；
+- **发散与行程饱和态**：增益过大、极性反接或延迟失配导致残余波前不断放大，DM 相位撞上**行程限幅削顶**（并伴随积分 windup）；
+- **突发跳变态**：执行器毛刺或大气瞬变使原本已接近校正的波前突然冒出局部大斜率。
+
+在这些观测下，静态数据训练出的模型可能输出方向错误的斜率，DM 据此继续加码就会把镜面相位越推越偏。
+本模块让模型**先在闭环仿真环境里预训练（把上述状态全部看遍），再在真实数据上微调迁移**；同时微调阶段
+默认加入**闭环仿真回放（sim replay）+ 相对 L2-SP 权重锚定**，避免纯真实微调把刚学到的闭环危险状态「灾难性遗忘」掉。
+
+### 2. 模块组成
+
+| 文件 | 作用 |
+|---|---|
+| `datasets/ao_loop.py` | `AOClosedLoopConfig` + `AOLoopSimulator`：连续 AR(1) 大气演化 + DM 实际补偿相位 `a_dm`（含模态增益不均、模态串扰、可选单模态极性反接、单模态与总 RMS 行程限幅、防 windup 范数约束）+ NCPA 静态像差。残余波前系数 `r = a_atm - a_dm + a_ncpa`（单位 waves），PSF 对由 `φ_res = 2π Σ r_k Z_k` 衍射生成，**斜率标签取真实残余波前的子孔径平均相位梯度** `r @ G.T`（与 `compute_slope_labels` 等价，误差 ~2e-6）。内置 6 类状态配比（`static / converging / overshoot / diverging / saturated / transient`）与相机成像域随机化（离焦量抖动、通道独立高斯模糊、曝光增益、背景杂光与梯度、读出噪声 + 散粒噪声、归中残差偏移）。另提供 `export_synthetic_real_zernike_dataset` 生成「只有静态畸变 + ZerCof」的磁盘替身数据用于无硬件验证。 |
+| `datasets/hartmann.py`（扩展） | 新增 `ZernikeLabeledSlopeDataset`：同时支持 `HSSlop*.txt` 斜率标签与 `ZerCof*.txt` 泽尼克系数标签；支持 35 个非 piston 或 36 个含 piston 文件（`--z_piston auto/with/without`），单位 `wave` 或 `rad`（`--z_unit`）以及额外乘数 `--z_scale`，默认剔除 tip/tilt（与 `center_psf` 归中消除倾斜可观测性一致）后通过 `basis.slopes_from_coefs` 精确换算成 296 维斜率。同时修复原 `_read_gray_float` 先 `convert("L")` 导致 16-bit 图像亮部被截断到 255 的问题（现复用保留原始位深的 `read_gray_scaled`）。 |
+| `metrics/wavefront.py`（扩展） | `ZernikeSlopeBasis` 新增 `slopes_from_coefs`（系数→斜率正向矩阵乘法，加速标签换算）与 `modal_reconstructor`（只对 DM 可控模态求最小二乘重构矩阵，避免把不可控高阶模态噪声反馈进 DM）；`G` 的构造优化为全模态一次梯度求值（数值结果不变，提速数十倍）。 |
+| `models/ao_safety.py` | `RelativeL2SP`（无量纲相对参数漂移正则 `sum||θ-θ0||²/sum||θ0||²`）；`ClosedLoopSafetyGuard`（主机侧指令限幅保护器：单模态增量上限、总增量范数上限、非有限输出拒绝并保持原指令，纯 numpy，不进 ONNX）；`run_closed_loop_rollout`（把网络真正放入闭环回路，逐迭代渲染 PSF → 网络预测斜率 → 可控模态重构 → DM 指令更新，统计残余波前收敛率、发散率、DM 行程饱和率与步均方向 cos）。 |
+| `train_transfer.py` | 统一入口 `--stage pretrain / finetune / all`。内置公平对照组 `real_only_ft`（与迁移组**同一个预训练权重**出发，但 `sim_replay_ratio=0, l2sp=0`），直接对比纯真实微调的遗忘程度与迁移组的保持效果。输出权重、CSV 历史、`transfer_report.json`、`transfer_report.md` 与 4 张实验图。 |
+| `metrics/transfer_viz.py` | 4 张迁移专属图：`transfer_overview.png`（分状态斜率精度、相对预训练误差倍数热力图、真实集波前抑制、分状态方向余弦）、`transfer_closed_loop.png`（在环残余收敛曲线含 P10–P90 带 + 收敛/发散/DM 饱和率）、`transfer_training_curves.png`（预训练收敛 + 微调真实精度 vs 闭环状态保持曲线）、`transfer_hard_showcase.png`（危险状态下 PSF 与蓝真值/红预测矢量叠加）。 |
+
+### 3. 真实采集数据的标签与单位约定（上真实设备前务必核对）
+
+假设你的目录是：
+
+```
+real_capture/
+├── IFimg0.png ...      在焦 PSF（也支持 jpg/tif/bmp 等，前缀可用 --prefixes 改）
+├── DFimg0.png ...      离焦 PSF
+└── ZerCof0.txt ...     每行一个 Zernike 系数（35 个非 piston 或 36 个含 piston）
+```
+
+1. **系数顺序**：默认与仓库 `_zernike_modes` 的 ANSI 索引顺序一致（索引 0 为 `(0,0)` piston，索引 1/2 为 `(1,∓1)` tilt，索引 3/4/5 为 `n=2` …）。
+   - 若文件是 36 行（含 piston）→ `--z_piston with`（或 `auto` 自动识别）；
+   - 若文件是 35 行（去掉 piston）→ `--z_piston without`（`auto` 在 `n_max=7`、K=36 时也会自动识别为不含 piston 并从索引 1 对齐）；
+   - 若你的文件只有前 M 个低阶模态或截断了高阶模态，也可直接用 `--z_piston` 指定起点，只要 `起点 + M ≤ K = (n_max+1)(n_max+2)/2`，必要时用 `--n_max` 调大基矩阵阶数。
+2. **系数单位**：仓库内部斜率标签定义为子孔径内平均相位梯度（rad / 归一化单位长度），对应相位 `φ = 2π Σ a_k Z_k` 中 `a_k` 的单位是**波长倍数 waves**。
+   - 若你的 `ZerCof` 单位是 **波长 λ** → `--z_unit wave`（默认）；
+   - 若单位是 **弧度 rad**（相位）→ `--z_unit rad`（内部自动除以 `2π`）；
+   - 若单位是 **微米 μm** → `--z_unit wave --z_scale <1/工作波长μm>`（先转成 waves，或由 `z_scale` 一次乘到位）。
+3. **Tip/Tilt 与归中**：输入默认开启与部署端 C++ 完全一致的 `center_psf` 质心归中（`--img_scale` 8-bit 为 255、16-bit 为 65535，必须与部署 `NORMALIZE_DIVISOR` 相同）。归中会抹掉整体 tilt，因此标签默认也**剔除 tip/tilt**（`exclude_tilt=True`）；若你的系统没有归中且单独闭环了 tilt，可配合 `--no_center --include_tilt`（须与部署端预处理严格一致）。
+4. **域随机化要匹配真实设备特性**：预训练仿真的 `defocus`（离焦相位项幅值，rad）、`wavefront_rms_waves`（入射湍流强度 λ）、`stroke_total_rms` / `stroke_per_mode`（DM 行程限幅，λ）、`dm_gain_min/max`、`dm_crosstalk` 等可通过 `--ao_set key=value` 覆盖。如果你的 DM 可控模态不是 `n=2..6`，用 `--ao_set dm_n_min=... --ao_set dm_n_max=...` 改成实际可控阶数。
+
+### 4. 使用方法与命令
+
+```bash
+# 方式 A：分两步（推荐，便于单独管理预训练权重与多次微调试验）
+# Step 1：闭环仿真预训练（可选 --init_weights 从已有的静态 PSF 权重暖启动；不加则从零训练）
+python train_transfer.py --stage pretrain \
+    --pre_n_train 2400 --pre_n_val 360 --pre_epochs 20 \
+    --out_root ./transfer_out
+
+# Step 2：真实数据微调（默认同跑 real_only_ft 基线与回放+L2-SP 迁移组，自动产出全部对比图与报告）
+python train_transfer.py --stage finetune \
+    --pretrain_weights ./transfer_out/weights/hartmann_transfer_pretrain_best.pth \
+    --data_dir /path/to/real_capture \
+    --z_unit wave --z_piston auto \
+    --ft_epochs 12 --sim_replay_ratio 0.4 --l2sp 5.0 \
+    --out_root ./transfer_out
+
+# 方式 B：一条命令跑完预训练 → 纯真实微调基线 → 迁移微调 → 在环闭环对比评估
+python train_transfer.py --stage all \
+    --init_weights weights/hartmann_best.pth \
+    --data_dir /path/to/real_capture \
+    --out_root ./transfer_out
+
+# 无真实数据时快速验证整套机制（自动生成「合成真实采集替身」目录，仅用 ZerCof 标签）：
+python train_transfer.py --stage all --init_weights /path/to/static_psf_model.pth \
+    --demo_real_n 120 --out_root ./transfer_demo
+# 或极小规模冒烟测试（约 40s CPU）：
+python train_transfer.py --stage all --quick --out_root /tmp/transfer_smoke
+```
+
+**输出产物**（均位于 `<out_root>` 下）：
+- `weights/hartmann_transfer_pretrain_best.pth`：闭环仿真预训练最优权重（默认按 `active_rel` 选优，即收敛/过校正/发散三个闭环活跃态的平均 relRMSE；避免默认 `worst_rel` 被幅值极大的行程饱和态噪声独占而总在早期轮次误选）；
+- `weights/hartmann_transfer_ft_best.pth`：回放 + L2-SP 迁移微调最优权重（默认按 `真实val rel + 仿真最差状态 rel` 的 `score` 选优）；
+- `weights/hartmann_real_only_ft_best.pth`：纯真实微调基线权重（用于对照）；
+- `transfer_report.md` / `transfer_report.json`：三组模型（若给了 `--init_weights` 还会额外纳入起点纯静态模型 `static_init` 作「未闭环预训练」对照）的真实测试指标、6 类闭环状态斜率精度与方向余弦、在环闭环 rollout 收敛/发散/DM 饱和率（含开启 `ClosedLoopSafetyGuard` 后的对照），全部测试池/随机种子固定，互不重叠；
+- `figures/` 下 4 张图。
+
+### 5. 上真实 DM 闭环前的安全建议
+
+1. **在环增益覆盖检查**：用 `--rollout_gains 0.3,0.5,0.8,1.2` 覆盖你控制器实际使用的积分增益区间（考虑帧延迟、等效增益偏大等保守余量），确认模型方向 cos 在常用增益下显著为正且 `diverged_rate` 低。
+2. **首次闭环先小增益、开启主机限幅**：报告里单独给出了迁移模型开启 `ClosedLoopSafetyGuard` 后的在环表现。首次上镜建议先用保守积分增益 + 单步/总增量限幅运行若干拍，确认残余波前确实向 0 收敛后再放开步长。
+3. **部署侧网络本身不变**：`HartmannFFNet` 结构与输入输出契约没有改动，迁移微调产出的 `.pth` 可直接用原有 `deploy/build_engine.py` 导出 ONNX / TensorRT engine；`ClosedLoopSafetyGuard` 属于网络之外的主机控制逻辑（纯 numpy，十几行逻辑可直接翻译进 C++ 回路）。
 
 ---
 
