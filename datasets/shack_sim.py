@@ -299,11 +299,10 @@ def phase_slope_labels(patches, pupil_radius_px):
     return (np.stack([gx, gy], axis=-1) * float(pupil_radius_px)).astype(np.float32)
 
 
-def _simulate_once(rng, cfg, ctx, attempt):
-    """传播并生成一帧候选样本，返回 (sample_dict, max_disp, finite_ok)。"""
+def _propagate_field(rng, cfg, ctx):
+    """BPM 分步光传播，返回中心裁剪后的接收复场 E [H,W] 与传播参数 dict。"""
     c = cfg.cell_px
     n = ctx.n
-    R_px = ctx.layout["pupil_radius_px"]
     d_over_r0 = _log_uniform(rng, *cfg.d_over_r0)
     fresnel = _log_uniform(rng, *cfg.fresnel_px)
     r0 = c / d_over_r0                                      # 子孔径口径 / r0
@@ -325,7 +324,17 @@ def _simulate_once(rng, cfg, ctx, attempt):
         E = sfft.ifft2(sfft.fft2(E) * H)
     E = E[ctx.off:ctx.off + cfg.image_size, ctx.off:ctx.off + cfg.image_size]
     E = E.astype(np.complex64)
+    info = dict(d_over_r0=d_over_r0, pupil_over_r0=ctx.diameter_px / r0,
+                fresnel_px=fresnel, r0_px=r0, z_px=z, sigma_r2=sigma_r2,
+                external_phase=False)
+    return E, info
 
+
+def _render_field_sample(E, rng, cfg, ctx, attempt, prop_info):
+    """由接收复场 E [H,W]（image_size 网格）生成哈特曼输入/目标图与标签（不重采样随机数顺序）。"""
+    c = cfg.cell_px
+    R_px = ctx.layout["pupil_radius_px"]
+    E = np.asarray(E, dtype=np.complex64)
     # ---- 接收场 → 输入图（整块放置，散射光落入相邻格）----
     # 死格 dropout 是探测器/透镜缺陷，只作用于输入；目标相位取未置零的原始场
     # patches_all 的相位，否则死格在目标图里会被错误地变成「零倾斜光斑」。
@@ -381,8 +390,7 @@ def _simulate_once(rng, cfg, ctx, attempt):
                    ctx.off:ctx.off + cfg.image_size] > 0
     ii = inten[pm]
     stats = dict(
-        d_over_r0=d_over_r0, pupil_over_r0=ctx.diameter_px / r0,
-        fresnel_px=fresnel, r0_px=r0, z_px=z, sigma_r2=sigma_r2,
+        **prop_info,
         sigma_i2=float(ii.var() / (ii.mean() ** 2 + 1e-12)),
         flux_mean=float(flux.mean()), flux_std=float(flux.std()),
         flux_min=float(flux.min()), flux_max=float(flux.max()),
@@ -401,6 +409,65 @@ def _simulate_once(rng, cfg, ctx, attempt):
                   centroid=centroid, cog_input=cog_input, slope=slope,
                   stats=stats)
     return sample, max_d, finite_ok
+
+
+
+
+def _simulate_once(rng, cfg, ctx, attempt):
+    """BPM 传播一帧湍流场并渲染成哈特曼样本。"""
+    E, info = _propagate_field(rng, cfg, ctx)
+    return _render_field_sample(E, rng, cfg, ctx, attempt, info)
+
+
+def simulate_from_phase(phi, extent=4.8, seed=0, cfg=None, amplitude=None):
+    """由给定外部相位屏生成一对哈特曼去噪补全样本（用于与其他波前链路严格同源对比）。
+
+    Args:
+        phi:       [P, P] 相位分布（单位 rad），定义在归一化光瞳坐标 x, y ∈ [-extent, extent]
+                   的均匀方形网格上（光瞳半径 = 1.0，与 `TurbulencePhaseScreen` 的 `X/Y` 一致）。
+        extent:    `phi` 网格覆盖的视场半宽（光瞳半径归一化为 1）。
+        seed:      探测器噪声、dropout 与曝光抖动的随机种子。
+        cfg:       `ShackSimConfig`；None 时用默认配置。
+        amplitude: 可选 [P, P] 振幅分布（与 `phi` 同网格）；None 表示均匀振幅纯相位屏。
+
+    Returns:
+        与 `simulate_sample` 同结构的 dict（`input/target/slope/missing/cog_input/...`），
+        其中 `slope` 由截入各子孔径的局部复场差分相位梯度计算，单位为 rad / 归一化光瞳半径。
+    """
+    from scipy.ndimage import map_coordinates
+
+    cfg = cfg or ShackSimConfig()
+    ctx = get_context(cfg)
+    rng = np.random.default_rng(int(seed))
+    phi = np.asarray(phi, dtype=np.float64)
+    P = phi.shape[0]
+
+    H_img = cfg.image_size
+    c_img = ctx.n / 2.0
+    yy, xx = np.mgrid[0:H_img, 0:H_img]
+    # 与 _propagate_field 中心裁剪一致：大网格像素索引 = ctx.off + idx + 0.5 对应坐标 (idx_grid + 0.5 - c)
+    xx_px = (ctx.off + xx + 0.5) - c_img
+    yy_px = (ctx.off + yy + 0.5) - c_img
+    R_px = ctx.layout["pupil_radius_px"]
+    u_x, u_y = xx_px / R_px, yy_px / R_px
+
+    # 归一化坐标 u ∈ [-extent, extent] 映射到 phi 像素坐标（linspace(-extent, extent, P)）
+    gx = (u_x + extent) * (P - 1.0) / (2.0 * extent)
+    gy = (u_y + extent) * (P - 1.0) / (2.0 * extent)
+    phi_interp = map_coordinates(phi, [gy, gx], order=1, mode="nearest")
+    pm = ctx.pupil[ctx.off:ctx.off + H_img, ctx.off:ctx.off + H_img]
+    if amplitude is not None:
+        amp_interp = map_coordinates(np.asarray(amplitude, dtype=np.float64), [gy, gx],
+                                     order=1, mode="nearest")
+        amp_interp = amp_interp * pm
+    else:
+        amp_interp = pm.astype(np.float64)
+    E = (amp_interp * np.exp(1j * phi_interp)).astype(np.complex64)
+    info = dict(d_over_r0=0.0, pupil_over_r0=0.0, fresnel_px=0.0, r0_px=0.0,
+                z_px=0.0, sigma_r2=0.0, external_phase=True)
+    sample, max_d, _ = _render_field_sample(E, rng, cfg, ctx, 0, info)
+    sample["stats"]["max_total_disp_px"] = float(max_d)
+    return sample
 
 
 def simulate_sample(seed, cfg=None):

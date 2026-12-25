@@ -38,6 +38,8 @@ from metrics import (ShackGeometry, ZernikeSlopeBasis, mode_breakdown,
                      shack_batch_stats, shack_unlabeled_stats, sign_error_ratio,
                      slope_metrics, summarize_shack_stats, wavefront_rms)
 from models import build_model
+from metrics.viz import (plot_hartmann_test_suite, plot_shack_test_suite,
+                         plot_zernike_test_suite, plot_shack_full_comparison)
 
 import matplotlib
 matplotlib.use("Agg")
@@ -585,235 +587,30 @@ def _report_shack_unlabeled(P, I, geom, lat, mean_lat_ms, model_name,
         plt.savefig(os.path.join(samples_dir, f"real_sample_{i}.png"), dpi=150)
         plt.close()
 
+    # 汇总式两列对比大图（复用公共展示模块）
+    show_n = min(max(args.num_visualize, 1), 6, n)
+    items = []
+    for i in range(show_n):
+        items.append(dict(input=I[i, 0], pred=P[i, 0], target=None,
+                          banner=f"{names[i]}  |  光通量 CV：{u['flux_cv_in'][i]:.3f} → {u['flux_cv_out'][i]:.3f}"))
+    plot_shack_full_comparison(items, os.path.join(results_dir, "shack_real_overview.png"),
+                               title="真实原始帧去噪补全前后对比（无真值）")
+
 
 def _plot_shack(P, T, I, per, geom, summ, results_dir, samples_dir, args, aux):
-    N = geom.num_subap
-    layout = geom.layout
-    y0, x0 = geom.y0, geom.x0
-    ccx = x0 + geom.cell_px / 2.0
-    ccy = y0 + geom.cell_px / 2.0
-
-    cp, fp = geom.centroids(P)
-    ct, ft = geom.centroids(T)
-    ci, fi = geom.centroids(I, subtract_floor=True)
-    if aux.get("cog_input") is not None:
-        ci_disp = np.asarray(aux["cog_input"], dtype=np.float64).reshape(len(P), N, 2)
-    else:
-        ci_disp = ci
-
-    # 1) 质心位移真值 vs 预测散点（区分缺失/非缺失）
-    m = np.asarray(aux["missing"]).reshape(len(P), N) > 0.5 if aux.get("missing") is not None \
-        else np.zeros((len(P), N), dtype=bool)
-    fig, axes = plt.subplots(1, 2, figsize=(13, 6))
-    for ax, ax_i, label in zip(axes, (0, 1), ("dx (px)", "dy (px)")):
-        t_v, p_v = ct[..., ax_i].ravel(), cp[..., ax_i].ravel()
-        m_v = m.ravel()
-        ax.scatter(t_v[~m_v], p_v[~m_v], s=5, alpha=0.3, color="#2563eb", label="Non-missing")
-        ax.scatter(t_v[m_v], p_v[m_v], s=12, alpha=0.7, color="#dc2626", label="Missing in input")
-        lim = max(float(np.abs(t_v).max()), float(np.abs(p_v).max()), 0.5) * 1.1
-        ax.plot([-lim, lim], [-lim, lim], "k--", lw=1)
-        ax.set_xlim(-lim, lim)
-        ax.set_ylim(-lim, lim)
-        ax.set_xlabel(f"Target {label}")
-        ax.set_ylabel(f"Restored COG {label}")
-        ax.set_title(f"{label}: corr={np.corrcoef(t_v, p_v)[0,1]:.4f}")
-        ax.grid(True, linestyle=":", alpha=0.5)
-        ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "shack_scatter.png"), dpi=200)
-    plt.close()
-
-    # 2) 逐子孔径 RMSE：输入直接 COG vs 网络恢复 COG
-    rmse_in = np.sqrt(np.mean((ci_disp - ct) ** 2, axis=(0, 2)))
-    rmse_out = np.sqrt(np.mean((cp - ct) ** 2, axis=(0, 2)))
-    miss_rate = m.mean(axis=0)
-    plt.figure(figsize=(14, 4.8))
-    k = np.arange(N)
-    w = 0.42
-    plt.bar(k - w / 2, rmse_in, w, label=f"Input COG (mean {rmse_in.mean():.3f} px)", color="#94a3b8")
-    plt.bar(k + w / 2, rmse_out, w, label=f"Restored COG (mean {rmse_out.mean():.3f} px)", color="#dc2626", alpha=0.85)
-    for j in range(N):
-        if miss_rate[j] > 0.05:
-            plt.axvline(j, color="#f59e0b", lw=0.5, alpha=0.25)
-    plt.xlabel("Subaperture Index (yellow tint lines mark subapertures frequently missing)")
-    plt.ylabel("COG RMSE (px)")
-    plt.title("Per-Subaperture Centroid RMSE: Input COG vs Network-Restored COG")
-    plt.legend()
-    plt.grid(axis="y", linestyle=":", alpha=0.4)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "shack_rmse_per_subap.png"), dpi=200)
-    plt.close()
-
-    # 3) 波前残差基线对比柱状图
-    labels = ["Uncorrected\n(zero corr.)", "Input direct\nCOG", "Restored image\nCOG (ours)"]
-    vals = [summ.get("wave_zero", np.nan), summ.get("wave_cog_in", np.nan), summ.get("wave_res", np.nan)]
-    plt.figure(figsize=(7.5, 5))
-    bars = plt.bar(labels, vals, color=["#64748b", "#3b82f6", "#dc2626"], alpha=0.88, width=0.55)
-    for b, v in zip(bars, vals):
-        if np.isfinite(v):
-            plt.text(b.get_x() + b.get_width() / 2, v, f"{v:.4f} λ", ha="center", va="bottom", fontsize=10)
-    plt.ylabel("Wavefront Residual RMS (λ, non-piston)")
-    plt.title("Wavefront Residual: Baselines vs ShackRestoreNet")
-    plt.grid(axis="y", linestyle=":", alpha=0.4)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "shack_wavefront_rms.png"), dpi=200)
-    plt.close()
-
-    # 4) 逐样本对比图
-    fp_ratio_in = fi / np.maximum(np.median(fi, axis=1, keepdims=True), 1e-12)
-    fp_ratio_out = fp / np.maximum(fp.mean(axis=1, keepdims=True), 1e-12)
-    for i in range(min(args.num_visualize, len(P))):
-        vmax = max(float(T[i].max()), 1e-3) * 1.08
-        fig = plt.figure(figsize=(17, 10))
-        gs = fig.add_gridspec(2, 3, height_ratios=[1.0, 1.0])
-        a0 = fig.add_subplot(gs[0, 0])
-        a0.imshow(I[i, 0], cmap="inferno", vmin=0, vmax=vmax)
-        a0.set_title(f"Input (Sample {i})")
-
-        a1 = fig.add_subplot(gs[0, 1])
-        a1.imshow(T[i, 0], cmap="inferno", vmin=0, vmax=vmax)
-        a1.set_title("Target (phase-only, complete)")
-
-        a2 = fig.add_subplot(gs[0, 2])
-        a2.imshow(P[i, 0], cmap="inferno", vmin=0, vmax=vmax)
-        a2.set_title(f"Restored (RMSE {per['cent_rmse'][i]:.3f} px)")
-
-        a3 = fig.add_subplot(gs[1, 0])
-        rmax = 0.25 * vmax
-        im = a3.imshow(P[i, 0] - T[i, 0], cmap="RdBu_r", vmin=-rmax, vmax=rmax)
-        a3.set_title("Restored - Target")
-        plt.colorbar(im, ax=a3, fraction=0.046)
-
-        a4 = fig.add_subplot(gs[1, 1])
-        # 质心位移矢量（屏幕坐标：ylim 倒置后 dy>0 向屏幕下方指，与图像行方向一致）
-        a4.quiver(ccx, ccy, ct[i, :, 0], ct[i, :, 1], angles="xy", scale_units="xy",
-                  scale=0.04, color="#2563eb", width=0.004, label="Target shift")
-        a4.quiver(ccx, ccy, cp[i, :, 0], cp[i, :, 1], angles="xy", scale_units="xy",
-                  scale=0.04, color="#dc2626", width=0.003, alpha=0.8, label="Restored shift")
-        if m[i].any():
-            a4.scatter(ccx[m[i]], ccy[m[i]], s=110, facecolors="none", edgecolors="#f59e0b",
-                       linewidths=1.6, label=f"Missing in input ({int(m[i].sum())})")
-        a4.set_xlim(0, geom.image_size)
-        a4.set_ylim(geom.image_size, 0)
-        a4.set_aspect("equal")
-        a4.set_title("COG Displacement Vectors (screen coords)")
-        a4.legend(fontsize=8, loc="upper right")
-
-        a5 = fig.add_subplot(gs[1, 2])
-        kk = np.arange(N)
-        a5.plot(kk, np.clip(fp_ratio_in[i], 0, 2.5), ".", ms=3, color="#64748b", alpha=0.6, label="Input flux/median (clip 2.5)")
-        a5.plot(kk, fp_ratio_out[i], "-", lw=1.2, color="#dc2626", label="Restored flux/mean")
-        a5.axhline(1.0, color="#2563eb", ls="--", lw=1, label="Target (ideal uniform)")
-        a5.set_ylim(0, 2.6)
-        a5.set_xlabel("Subaperture Index")
-        a5.set_ylabel("Relative Flux")
-        a5.set_title("Flux Equalization (input scattered → restored flat)")
-        a5.legend(fontsize=8)
-        a5.grid(True, linestyle=":", alpha=0.4)
-
-        for a in (a0, a1, a2):
-            a.axis("off")
-        plt.tight_layout()
-        plt.savefig(os.path.join(samples_dir, f"sample_{i}.png"), dpi=150)
-        plt.close()
+    """薄封装：实际绘图实现已统一抽取到 `metrics.viz.plot_shack_test_suite`。"""
+    plot_shack_test_suite(P, T, I, per, geom, summ, results_dir, samples_dir,
+                          args.num_visualize, aux)
 
 
 def _plot_hartmann(P, T, results_dir, samples_dir, args, I):
-    n = len(P)
-    plt.figure(figsize=(7, 7))
-    plt.scatter(T.flatten(), P.flatten(), s=6, alpha=0.25, color="#2563eb")
-    lim = max(np.abs(T).max(), np.abs(P).max()) * 1.05
-    plt.plot([-lim, lim], [-lim, lim], "r--", lw=1.5, label="y = x")
-    plt.axhline(0, color="k", lw=0.5)
-    plt.axvline(0, color="k", lw=0.5)
-    plt.xlim(-lim, lim)
-    plt.ylim(-lim, lim)
-    plt.xlabel("True Slope")
-    plt.ylabel("Predicted Slope")
-    plt.title("Hartmann Slopes: True vs Predicted")
-    plt.legend()
-    plt.grid(True, linestyle=":", alpha=0.4)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "hartmann_scatter.png"), dpi=200)
-    plt.close()
-
-    p2 = P.reshape(n, -1, 2)
-    t2 = T.reshape(n, -1, 2)
-    rmse = np.sqrt(np.mean((p2 - t2) ** 2, axis=(0, 2)))
-    plt.figure(figsize=(11, 4))
-    plt.bar(np.arange(len(rmse)), rmse, color="#2563eb", alpha=0.85)
-    plt.xlabel("Subaperture Index")
-    plt.ylabel("RMSE")
-    plt.title("RMSE per Subaperture")
-    plt.grid(axis="y", linestyle=":", alpha=0.6)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "hartmann_rmse_per_subap.png"), dpi=200)
-    plt.close()
-
-    for i in range(min(args.num_visualize, n)):
-        fig, axes = plt.subplots(1, 3, figsize=(16, 4))
-        axes[0].imshow(I[i, 0], cmap="gray")
-        axes[0].set_title("In-Focus PSF")
-        axes[1].imshow(I[i, 1] if I.shape[1] > 1 else I[i, 0], cmap="gray")
-        axes[1].set_title("Defocus PSF")
-        for a in axes[:2]:
-            a.axis("off")
-        k = np.arange(p2.shape[1])
-        axes[2].plot(k, t2[i, :, 0], "o", ms=3, label="True x", color="#16a34a")
-        axes[2].plot(k, p2[i, :, 0], "x", ms=3, label="Pred x", color="#dc2626")
-        axes[2].plot(k, t2[i, :, 1], "o", ms=3, label="True y", color="#2563eb")
-        axes[2].plot(k, p2[i, :, 1], "x", ms=3, label="Pred y", color="#ea580c")
-        axes[2].set_title(f"Sample {i} Slopes")
-        axes[2].set_xlabel("Subaperture")
-        axes[2].legend(fontsize=7, ncol=2)
-        axes[2].grid(True, linestyle=":", alpha=0.5)
-        plt.tight_layout()
-        plt.savefig(os.path.join(samples_dir, f"sample_{i}.png"), dpi=150)
-        plt.close()
+    """薄封装：统一实现见 `metrics.viz.plot_hartmann_test_suite`。"""
+    plot_hartmann_test_suite(P, T, I, results_dir, samples_dir, args.num_visualize)
 
 
 def _plot_zernike(P, T, results_dir, samples_dir, args, I):
-    n, m = P.shape
-    rmse = np.sqrt(np.mean((T - P) ** 2, axis=0))
-    plt.figure(figsize=(10, 4))
-    plt.bar([f"Z{i}" for i in range(m)], rmse, color="#2563eb", alpha=0.85)
-    plt.ylabel("RMSE")
-    plt.title("Absolute RMSE per Zernike Mode")
-    plt.grid(axis="y", linestyle=":", alpha=0.6)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "zernike_rmse_per_mode.png"), dpi=200)
-    plt.close()
-
-    plt.figure(figsize=(7, 7))
-    plt.scatter(T.flatten(), P.flatten(), s=8, alpha=0.25, color="#2563eb")
-    lim = max(np.abs(T).max(), np.abs(P).max()) * 1.05
-    plt.plot([-lim, lim], [-lim, lim], "r--", lw=1.5, label="y = x")
-    plt.axhline(0, color="k", lw=0.5)
-    plt.axvline(0, color="k", lw=0.5)
-    plt.xlim(-lim, lim)
-    plt.ylim(-lim, lim)
-    plt.xlabel("True Coefficients")
-    plt.ylabel("Predicted Coefficients")
-    plt.title("Global True vs Predicted Zernike Coefficients")
-    plt.legend()
-    plt.grid(True, linestyle=":", alpha=0.4)
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, "zernike_scatter.png"), dpi=200)
-    plt.close()
-
-    for i in range(min(args.num_visualize, n)):
-        plt.figure(figsize=(12, 4))
-        x = np.arange(m)
-        w = 0.35
-        plt.bar(x - w / 2, T[i], w, label="True", alpha=0.85, color="#16a34a")
-        plt.bar(x + w / 2, P[i], w, label="Pred", alpha=0.85, color="#dc2626")
-        plt.title(f"Sample {i} Zernike Coefficients")
-        plt.xlabel("Mode Index")
-        plt.legend()
-        plt.grid(axis="y", linestyle=":", alpha=0.6)
-        plt.tight_layout()
-        plt.savefig(os.path.join(samples_dir, f"sample_{i}.png"), dpi=150)
-        plt.close()
+    """薄封装：统一实现见 `metrics.viz.plot_zernike_test_suite`。"""
+    plot_zernike_test_suite(P, T, results_dir, samples_dir, args.num_visualize)
 
 
 if __name__ == "__main__":

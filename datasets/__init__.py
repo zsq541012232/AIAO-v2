@@ -29,6 +29,7 @@ _SHACK_LAZY = {
     "ShackSimConfig": ".shack_sim",
     "get_optics": ".shack_sim",
     "simulate_sample": ".shack_sim",
+    "simulate_from_phase": ".shack_sim",
 }
 
 

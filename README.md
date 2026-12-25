@@ -37,9 +37,10 @@ AIAO/
 │   ├── simulate.py             湍流相位屏 → PSF → 斜率标签仿真
 │   ├── shack_sim.py            强闪烁哈特曼整幅图仿真（BPM + 散粒/读出噪声 + 缺失标签）
 │   └── shack.py                shack 数据集：在线仿真 / memmap 缓存 / 真实帧 / 成对微调 / 噪声标定
-├── metrics/                    评估
-│   ├── wavefront.py            ZernikeSlopeBasis / wavefront_rms / mode_breakdown
-│   └── shack.py                ShackGeometry / PSNR / SSIM / COG 质心 RMSE / 波前残差 / 无标签统计
+├── metrics/                    评估与统一可视化
+│   ├── wavefront.py            ZernikeSlopeBasis（含 coefs_from_slopes / wavefront_map）/ 多源斜率波前反演误差
+│   ├── shack.py                ShackGeometry / PSNR / SSIM / COG 质心 RMSE / 波前残差 / 无标签统计
+│   └── viz.py                  统一绘图模块：散点/逐格柱状/波前柱 + Shack 全幅/局部放大美图 + 2D 波前分布与残差图（hartmann / shack / zernike 共用）
 ├── deploy/                     TensorRT 部署（C++ / DLL，TensorRT 8.6.1）
 │   ├── model_api.h             纯 C 接口（斜率 + Shack 图像 U8/U16）
 │   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（自动识别 kSlopes / kShackImage，线程安全）
@@ -50,7 +51,8 @@ AIAO/
 │   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
 │   └── README.md               部署说明
 ├── train.py                    统一训练入口（--task）
-└── test.py                     统一测试入口（--task）
+├── test.py                     统一批量测试入口（--task；绘图委托给 metrics/viz.py）
+└── analyze_shack.py            展示级可视化与「PSF→斜率 / Shack 去噪→COG」联合波前反演分析脚本
 ```
 
 **已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
@@ -527,7 +529,62 @@ python test.py --task shack --data real --data_dir path/to/raw \
 - `results/shack_real_stats.csv`：逐帧无监督统计与单帧延迟；
 - `results/shack_restored/<原文件名主干>_restored.npy`：`float32` 恢复图（`[H, W]`，`[0,1]` 量级，可直接用于自定义 COG 流程）和
   `<原文件名主干>_restored_u16.png`：16-bit PNG 可视化图；
-- `results/shack_samples_plots/real_sample_{i}.png`：输入 / 恢复 / 差值三联图（前 `--num_visualize` 帧）。
+- `results/shack_samples_plots/real_sample_{i}.png`：输入 / 恢复 / 差值三联图（前 `--num_visualize` 帧）；
+  另由公共模块生成汇总两列大图 `results/shack_real_overview.png`。
+
+#### 6.4 展示级大图、局部放大与统一波前反演（`analyze_shack.py`）
+
+**为什么不删掉 `test.py`？** 两者职责不同，代码已经拆分且消除了重复绘图逻辑：
+
+| 脚本 / 模块 | 定位 |
+|---|---|
+| `test.py` | **测试集批量指标评估**：自动复现 `split_indices`、统计均值与分项指标、写 CSV/JSON、无标签真实帧批量落盘 `.npy` 与 16-bit PNG。文件内不再手写散点/柱状代码，统一调用 `metrics/viz.py` 中的 `plot_*_test_suite`。 |
+| `metrics/viz.py` | **全部绘图的唯一公共实现**：通用真值-预测散点、逐子孔径/模态柱状、波前残差柱（`shack`/`hartmann`/`zernike` 三个任务共用），以及 Shack 全幅对比大图、缺失格局部放大图、2D 波前相位/残差图、斜率矢量图。自动检测系统 CJK 字体（有中文则用中文，无中文字体自动回退英文，服务器不会出现方框乱码），复杂多面板采用英寸绝对坐标排版避免重叠。 |
+| `analyze_shack.py` | **报告/论文级单帧与少帧展示图 + 跨模型统一波前反演对比**：自动从候选池挑出「典型缺失 / 高缺失 / 大位移」代表帧，输出配色统一的大图。 |
+
+常用命令：
+
+```bash
+# 1) 仿真去噪补全展示：shack_overview.png + 2 张缺失局部放大图 + shack_showcase_summary.json
+python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_out
+
+# 2) 真实无标签帧展示（自动识别 8/16-bit 并按位深缩放；自动切换为「补全前/补全后」两列）
+python analyze_shack.py --shack_weights weights/shack_best.pth \
+    --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_real
+
+# 3) 同时传入 PSF→斜率模型权重：开启同一湍流波前下两条链路的联合波前反演对比
+python analyze_shack.py --shack_weights weights/shack_best.pth \
+    --psf_weights weights/hartmann_best.pth --out_dir analysis_joint --n_joint 16
+```
+
+**第 3 种模式（联合波前反演）做了什么：**
+
+- 用 `TurbulencePhaseScreen` 采样同一批湍流相位屏 `φ`：
+  - **链路 A（PSF 波前/斜率反演）**：由 `φ` 计算在焦与离焦 PSF 对（按 `hartmann` 训练相同的离焦量、噪声与质心归中处理）→ `HartmannFFNet` 直接预测 148 个子孔径斜率 `S_psf`；
+  - **链路 B（哈特曼去噪补全）**：用 `datasets.shack_sim.simulate_from_phase(phi, extent=...)`（由给定外部相位屏生成接收场的新接口，与常规 `simulate_sample` 共用完全相同的渲染与噪声代码）生成同一波前对应的原始哈特曼图与干净目标图 → 计算原始图直接 COG 斜率 `S_cog_in`，以及 `ShackRestoreNet` 恢复图 COG 斜率 `S_cog_out`。
+- 两组斜率物理单位一致（均为 `rad / 归一化光瞳半径`，子孔径排列同为 `build_circular_subap_coords`），统一通过**同一个 `ZernikeSlopeBasis`**（`wavefront_errors_from_slopes`）最小二乘反演为 Zernike 系数（单位：波长 λ），并合成二维波前相位图（`basis.wavefront_map`）。piston（`n=0`）不可观测统一剔除。
+- 输出文件（均在 `--out_dir` 下）：
+  - `joint_wavefront_maps.png`：代表样本的上排「2D 波前相位分布」（真值 vs 各方法反演）与下排「残差分布」（未校正 / 各方法，共享色标）；
+  - `joint_wavefront_rms_bars.png`：整批平均波前残差 RMS 对比柱（不校正 / PSF 斜率网络 / 原始直接 COG / 去噪补全后 COG）；
+  - `joint_per_mode_rmse.png`：非 piston 各 Zernike 模态的重建 RMSE 分组柱状图（观察 PSF 链路与 Shack 链路各自擅长的阶数）；
+  - `joint_slope_scatter.png`：三组斜率相对解析相位梯度真值的散点（COG 面板用红色标出原输入中缺失的子孔径）；
+  - `joint_slope_quiver.png`：代表样本的斜率矢量场四联图（橙圈标出缺失格位置）；
+  - `joint_wavefront_summary.json`：所有方法的残差 RMS、较不校正的降幅百分比与 tilt/低阶/中阶/高阶误差分解。
+
+**实测联合对比参考数字**（CPU 沙箱小规模训练模型：Shack 模型为前文 0.505 M / 20 epoch / 1040 帧缓存；PSF 模型 `HartmannFFNet` 用默认 `base_ch=24` 在 1500 帧 × 10 epoch 训练、200 帧独立测试集 `relRMSE=0.489, cos=0.872`）：
+
+在同一批 16 帧独立采样湍流相位屏上（实际入射非 piston 波前残差基线 `0.2343 λ`，单位均为 λ）：
+
+| 波前估计链路 | 相对真值波前残差 RMS（λ） | 较不校正降低 |
+|---|---:|---:|
+| 不校正（零斜率基线） | 0.2343 | 0% |
+| PSF → 斜率网络（`HartmannFFNet`）直接输出 | 0.0888 | 62.1% |
+| 原始闪烁/缺失哈特曼图直接 COG | 0.0948 | 59.6% |
+| **Shack 去噪补全后哈特曼图 COG** | **0.0190** | **91.9%** |
+| （参考上限）干净目标参考图直接 COG | 0.0058 | 97.5% |
+
+去噪补全后的 COG 斜率散点与解析相位梯度真值相关系数约 **0.99**，波前残差比直接 PSF→斜率网络低约 4.7 倍
+（注：PSF 网络只训练了 10 epoch，继续充分训练性能还会提升；此表用于验证「去噪补全保留并净化了相位斜率信息」这一物理链路结论，而非两条模型极限上限的严格公平竞赛）。
 
 ---
 
