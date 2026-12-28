@@ -443,57 +443,146 @@ def fig02(res_map=None):
 # ---------------------------------------------------------------------------
 # 图 3 相位多样性成像光路与扩展目标成像
 # ---------------------------------------------------------------------------
-def fig03(ds=None):
-    fig, ax = new_canvas(15.5, 9.4, (0, 16), (0, 9.0))
-    # 顶部光路示意
-    ax.add_patch(Rectangle((0.35, 5.15), 15.15, 3.75, fc="#FAFBFD", ec="#C9D2DE", lw=1.2, zorder=1))
-    box(ax, 0.65, 6.35, 2.35, 1.55, "入射畸变波前", ["P(ρ)·exp(jφ_res(ρ))"], fc=C_LBLUE, ec=C_BLUE,
-        title_size=9.8, body_size=8.8)
-    # 分束器
-    ax.add_patch(Rectangle((3.55, 6.55), 0.75, 1.15, angle=45, fc="#DCE6F2", ec=C_GRAY, lw=1.2, zorder=3))
-    ax.text(3.92, 6.1, "分束器 BS", ha="center", fontsize=8.6, color=C_GRAY)
-    arrow(ax, (3.0, 7.12), (3.75, 7.12))
-    # 在焦支路
-    box(ax, 5.25, 6.45, 2.2, 1.35, "在焦成像", ["PSF_IF = |F{P·e^{jφ_res}}|²"], fc=C_LGREEN, ec=C_GREEN,
-        title_size=9.4, body_size=8.6)
-    arrow(ax, (4.25, 7.12), (5.25, 7.12))
-    box(ax, 8.15, 6.45, 1.85, 1.35, "相机 1", ["在焦图像 I_IF"], fc=C_LGRAY, ec=C_GRAY, title_size=9.4, body_size=8.6)
-    arrow(ax, (7.45, 7.12), (8.15, 7.12))
-    # 离焦支路（向下折）
-    box(ax, 5.25, 5.42, 2.2, 0.82, "离焦相位 φ_def = 2 rad · Z_4", [], fc=C_LORANGE, ec=C_ORANGE, title_size=8.6)
-    elbow(ax, [(4.05, 6.55), (4.05, 5.83), (5.25, 5.83)], color=C_ORANGE)
-    box(ax, 8.15, 5.42, 1.85, 0.82, "相机 2：离焦图像 I_DF", [], fc=C_LGRAY, ec=C_GRAY, title_size=8.6)
-    arrow(ax, (7.45, 5.83), (8.15, 5.83), color=C_ORANGE)
-    ax.text(11.0, 7.55, "双路同时成像：单次曝光获得在焦 / 离焦 PSF 对", fontsize=10.0, color="#123B66",
-            fontweight="bold", ha="left")
-    ax.text(11.0, 6.85, "相位多样性消除单幅图像相位反演的多解与停滞", fontsize=9.4, color=C_GRAY, ha="left")
-    ax.text(11.0, 6.15, "离焦模式：Noll 第 4 阶（n=2, m=0）", fontsize=9.4, color=C_GRAY, ha="left")
-    ax.text(11.0, 5.55, "扩展目标成像：I_img = O * PSF", fontsize=9.4, color=C_GRAY, ha="left")
+# 图 3 / 图 7 共用仿真示例图像缓存（避免重复构建仿真器，且无需外部 datasets.npz）
+_DEMO_IMG_CACHE = None
 
-    # 底部：扩展目标示例（真实渲染的十字靶标图像）
+
+def _get_demo_images():
+    """生成图 3 与图 7 所需的高清仿真示例图像（复用 PatentSim 物理成像模型）。"""
+    global _DEMO_IMG_CACHE
+    if _DEMO_IMG_CACHE is not None:
+        return _DEMO_IMG_CACHE
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from patent_validation import PatentSim
+    sim = PatentSim(seed=7)
+    rng = np.random.default_rng(20261228)
+    a_mid = rng.normal(size=15).astype(np.float32)
+    a_mid *= 1.45 / np.linalg.norm(a_mid)
+    a_open = rng.normal(size=15).astype(np.float32)
+    a_open *= 2.05 / np.linalg.norm(a_open)
+    a_closed = a_open * 0.16
+    phi_mid = sim.res_phase_grid(a_mid, None)[None]
+    p_mid, d_mid = sim.render_images(phi_mid, extended=False)
+    pe_mid, de_mid = sim.render_images(phi_mid, extended=True)
+    phi_open = sim.res_phase_grid(a_open, None)[None]
+    p_open, _ = sim.render_images(phi_open, extended=False)
+    pe_open, _ = sim.render_images(phi_open, extended=True)
+    phi_closed = sim.res_phase_grid(a_closed, None)[None]
+    p_closed, _ = sim.render_images(phi_closed, extended=False)
+    pe_closed, _ = sim.render_images(phi_closed, extended=True)
+    _DEMO_IMG_CACHE = {
+        "fig03": [p_mid[0], d_mid[0], pe_mid[0], de_mid[0]],
+        "open_psf": p_open[0], "open_cross": pe_open[0],
+        "closed_psf": p_closed[0], "closed_cross": pe_closed[0],
+    }
+    return _DEMO_IMG_CACHE
+
+
+def fig03(ds=None):
+    _patent_rc()
+    W, H = 8.8, 7.7
+    fig, ax = new_canvas(W, H, (0, W), (0, H))
+    K = "#000000"
+    rects = []
+
+    def arr(p1, p2):
+        ax.add_patch(FancyArrowPatch(p1, p2, arrowstyle="-|>", mutation_scale=13.5,
+                                     lw=1.6, color=K, shrinkA=0, shrinkB=0, zorder=6))
+
+    # 上部：相位多样性双路成像光路（纯黑白线稿）
+    pgroup_v2(ax, 0.16, 3.86, 8.48, 3.68, "相位多样性双路成像光路（同步曝光）", size=11.5)
+
+    # 入射畸变波前 -> 分束器 BS
+    y_if, h_if = 5.68, 1.28
+    pbox_v2(ax, 0.28, y_if, 1.80, h_if, "入射畸变波前",
+            [r"$P(\rho)\,\mathrm{e}^{j\phi_{\mathrm{res}}}$"],
+            title_size=11.5, body_size=10.5)
+    rects.append(("IN", (0.28, y_if, 1.80, h_if)))
+    yc_if = y_if + h_if / 2.0  # 6.32
+
+    # 分束器（菱形半反半透镜符号）
+    bx, by, br = 2.66, yc_if, 0.31
+    arr((2.08, yc_if), (bx - br, by))
+    ax.add_patch(Polygon([(bx - br, by), (bx, by + br), (bx + br, by), (bx, by - br)],
+                         closed=True, fc="white", ec=K, lw=1.6, zorder=4))
+    ax.plot([bx - 0.20, bx + 0.20], [by - 0.20, by + 0.20], color=K, lw=1.2, zorder=5)
+    ax.text(bx, by + br + 0.24, "分束器 BS", ha="center", va="center",
+            fontsize=10.5, fontweight="bold", color=K, zorder=7)
+
+    # 在焦支路
+    pbox_v2(ax, 3.42, y_if, 2.12, h_if, "在焦成像支路",
+            [r"$\mathcal{F}\{P\mathrm{e}^{j\phi_{\mathrm{res}}}\}$", "生成在焦 PSF"],
+            title_size=11.5, body_size=10.5, line_sp=0.30)
+    rects.append(("IF", (3.42, y_if, 2.12, h_if)))
+    pbox_v2(ax, 6.24, y_if, 2.28, h_if, "相机 1（在焦）",
+            [r"在焦图像 $I_{\mathrm{IF}}$"],
+            title_size=11.5, body_size=10.5)
+    rects.append(("CAM1", (6.24, y_if, 2.28, h_if)))
+    arr((bx + br, yc_if), (3.42, yc_if))
+    arr((5.54, yc_if), (6.24, yc_if))
+
+    # 离焦支路（自分束器下端折转）
+    y_df, h_df = 4.08, 1.22
+    yc_df = y_df + h_df / 2.0  # 4.69
+    pbox_v2(ax, 3.42, y_df, 2.12, h_df, "离焦相位支路",
+            [r"$\phi_{\mathrm{def}}=2\,\mathrm{rad}\cdot Z_4$"],
+            title_size=11.5, body_size=10.5)
+    rects.append(("DF", (3.42, y_df, 2.12, h_df)))
+    pbox_v2(ax, 6.24, y_df, 2.28, h_df, "相机 2（离焦）",
+            [r"离焦图像 $I_{\mathrm{DF}}$"],
+            title_size=11.5, body_size=10.5)
+    rects.append(("CAM2", (6.24, y_df, 2.28, h_df)))
+    ax.plot([bx, bx], [by - br, yc_df], color=K, lw=1.6, zorder=5)
+    arr((bx, yc_df), (3.42, yc_df))
+    arr((5.54, yc_df), (6.24, yc_df))
+    plabel(ax, bx - 0.12, 5.30, "离焦支路", size=10.0, ha="right")
+    plabel(ax, 6.00, 5.50, "双路同时成像，对应同一残差波前", size=10.5)
+
+    # 下部：真实仿真的点目标 PSF 与十字扩展目标图像（4 幅方图）
+    ax.text(W / 2, 3.50, "点目标 PSF 与十字扩展目标成像示例（同一残差波前）",
+            ha="center", va="center", fontsize=11.5, fontweight="bold", color=K)
     if ds is not None:
-        Xt, Xte, St, Yt = ds["Xt"], ds["Xte"], ds["St"], ds["Yt"]
+        Xt, Xte, St = ds["Xt"], ds["Xte"], ds["St"]
         idxs = []
         for s in ("open", "closed_mid", "error_edge", "lost_lock"):
             m = np.flatnonzero(St == s)
             if len(m):
                 idxs.append(m[len(m) // 3])
         idx = int(idxs[1]) if len(idxs) > 1 else 0
-        imgs = [
-            ("在焦 PSF（点目标）", Xt[idx, 0], "gray"),
-            ("离焦 PSF（点目标）", Xt[idx, 1], "gray"),
-            ("在焦图像（十字扩展目标）", Xte[idx, 0], "gray"),
-            ("离焦图像（十字扩展目标）", Xte[idx, 1], "gray"),
-        ]
-        x0, y0, w, h = 0.55, 1.02, 3.30, 3.05
-        for j, (title, im, cmap) in enumerate(imgs):
-            axs = ax.inset_axes([x0 + j * (w + 0.55), y0, w, h], transform=ax.transData)
-            axs.imshow(im, cmap=cmap, vmin=0, vmax=255)
-            axs.set_title(title, fontsize=9.6, color="#123B66")
-            axs.set_xticks([]); axs.set_yticks([])
-        ax.text(8.0, 0.50, "扩展目标：中心横竖亮线的十字靶标 O(x,y)，总能量归一化为 1；"
-                            "成像为 O 与 PSF 的二维卷积", ha="center", fontsize=9.4, color=C_GRAY)
-    return save(fig, "fig03.png")
+        ims = [Xt[idx, 0], Xt[idx, 1], Xte[idx, 0], Xte[idx, 1]]
+    else:
+        ims = _get_demo_images()["fig03"]
+    titles = ["在焦 PSF（点目标）", "离焦 PSF（点目标）",
+              "在焦图像（十字扩展目标）", "离焦图像（十字扩展目标）"]
+    side, gap = 1.84, 0.24
+    x_start = (W - (4 * side + 3 * gap)) / 2.0
+    y_img = 1.04
+    for j, (title, im) in enumerate(zip(titles, ims)):
+        x = x_start + j * (side + gap)
+        axs = ax.inset_axes([x, y_img, side, side], transform=ax.transData)
+        axs.imshow(np.power(np.asarray(im, dtype=float) / 255.0, 0.8),
+                   cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+        axs.set_xticks([])
+        axs.set_yticks([])
+        for sp in axs.spines.values():
+            sp.set_visible(True)
+            sp.set_color(K)
+            sp.set_linewidth(1.3)
+        ax.text(x + side / 2, y_img + side + 0.21, title, ha="center", va="center",
+                fontsize=10.5, fontweight="bold", color=K)
+
+    ax.text(W / 2, 0.52,
+            "注：十字靶标总能量归一化为 1；扩展目标图像为 " + r"$I_{\mathrm{img}}=O\ast\mathrm{PSF}$" +
+            "（二维卷积），离焦为 Noll 第 4 阶。",
+            ha="center", va="center", fontsize=10.0, color=K)
+
+    issues = check_text_overflow(fig, ax, rects)
+    for s in issues:
+        print("fig03 WARN:", s)
+    return save_bw(fig, "fig03.png")
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +759,8 @@ def fig05(res=None):
 # 图 6 闭环控制时序图
 # ---------------------------------------------------------------------------
 def fig06():
-    fig, ax = plt.subplots(figsize=(12.5, 5.4), dpi=150)
+    _patent_rc()
+    fig, ax = plt.subplots(figsize=(8.8, 4.8), dpi=150)
     fig.patch.set_facecolor("white")
     rows = ["相机曝光与读出", "图像预处理", "ZernikeNet 推理", "控制律与 DM 映射", "DM 驱动更新"]
     spans = [
@@ -680,97 +770,140 @@ def fig06():
         [(2.40, 0.65), (6.40, 0.65)],
         [(3.05, 0.85), (7.05, 0.85)],
     ]
-    colors = ["#9ECAE1", "#A1D99B", "#BCBDDC", "#FDD0A2", "#D9D9D9"]
-    for i, (row, sp, c) in enumerate(zip(rows, spans, colors)):
+    fills = ["#F5F5F5", "#E8E8E8", "#D8D8D8", "#E8E8E8", "#C8C8C8"]
+    for i, (row, sp, fc) in enumerate(zip(rows, spans, fills)):
         y = len(rows) - 1 - i
-        ax.broken_barh(sp, (y - 0.32, 0.64), facecolors=c, edgecolors="#4A5568", linewidth=0.8)
+        ax.broken_barh(sp, (y - 0.23, 0.46), facecolors=fc,
+                       edgecolors="#000000", linewidth=1.5, zorder=3)
         for x0, w in sp:
-            ax.text(x0 + w / 2, y, f"{w:.2f} ms", ha="center", va="center", fontsize=8.2, color="#222222")
+            plabel(ax, x0 + w / 2, y + 0.40, f"{w:.2f} ms", size=10.5, bold=True)
     ax.set_yticks(range(len(rows)))
-    ax.set_yticklabels(list(reversed(rows)), fontsize=9.8)
+    ax.set_yticklabels(list(reversed(rows)), fontsize=11.5)
     ax.set_xlim(0, 8.0)
-    ax.set_xticks([0, 1, 2, 3, 4, 5, 6, 7, 8])
-    ax.set_xticklabels([f"{t} ms" for t in range(9)], fontsize=9)
-    ax.set_ylim(-0.6, len(rows) + 0.95)
-    ax.axvline(0, color=C_RED, lw=1.2, ls="--")
-    ax.axvline(4, color=C_RED, lw=1.4)
-    ax.axvline(8, color=C_RED, lw=1.2, ls="--")
-    ax.text(2.0, len(rows) + 0.62, "第 k 帧（4 ms）", ha="center", fontsize=10.5, color=C_RED, fontweight="bold")
-    ax.text(6.0, len(rows) + 0.62, "第 k+1 帧（4 ms）", ha="center", fontsize=10.5, color=C_RED, fontweight="bold")
-    ax.grid(axis="x", ls=":", color="#B0B7C3", lw=0.8)
-    ax.set_title("闭环控制时序：250 Hz 帧周期内完成“成像 → 推理 → 控制 → DM 更新”", fontsize=12, fontweight="bold", pad=14)
+    ax.set_ylim(-0.65, 6.05)
+    ax.set_xticks(range(9))
+    ax.set_xticklabels([str(t) for t in range(9)], fontsize=11)
+    ax.set_xlabel("时间 t（单位：ms）", fontsize=11.5, labelpad=6)
+
+    # 帧边界（纯黑线：边界虚线、帧间实线）
+    ax.axvline(0, color="#000000", lw=1.3, ls="--", zorder=2)
+    ax.axvline(8, color="#000000", lw=1.3, ls="--", zorder=2)
+    ax.axvline(4, color="#000000", lw=1.8, zorder=2)
+    for x0, label in ((0.0, "第 k 帧（T = 4 ms）"), (4.0, "第 k+1 帧（T = 4 ms）")):
+        ax.annotate("", xy=(x0 + 3.92, 5.12), xytext=(x0 + 0.08, 5.12),
+                    arrowprops=dict(arrowstyle="<->", lw=1.3, color="#000000"), zorder=4)
+        ax.text(x0 + 2.0, 5.48, label, ha="center", va="center",
+                fontsize=12, fontweight="bold", color="#000000")
+
+    ax.grid(axis="x", ls=":", color="#BFBFBF", lw=0.8, zorder=1)
+    ax.set_axisbelow(True)
+    ax.spines["left"].set_linewidth(1.4)
+    ax.spines["bottom"].set_linewidth(1.4)
     for sp in ("top", "right"):
         ax.spines[sp].set_visible(False)
-    fig.tight_layout()
-    path = os.path.join(FIG_DIR, "fig06.png")
-    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.08)
-    plt.close(fig)
-    print("saved", path)
-    return path
+    fig.subplots_adjust(left=0.235, right=0.985, top=0.97, bottom=0.22)
+    fig.text(0.5, 0.035, "注：图示为单帧时间预算分配，合计 3.90 ms < 4.00 ms 帧周期（250 Hz，余量 0.10 ms）。",
+             ha="center", va="center", fontsize=10.5, color="#000000")
+    return save_bw(fig, "fig06.png")
+
+
 
 
 # ---------------------------------------------------------------------------
 # 图 7 闭环验证系统可视化界面布局
 # ---------------------------------------------------------------------------
 def fig07():
-    fig, ax = new_canvas(15.0, 10.3, (0, 15), (0, 10.2))
-    ax.add_patch(Rectangle((0.25, 0.25), 14.5, 9.75, fc="#F4F6FA", ec="#9AA4B2", lw=1.6))
-    ax.add_patch(Rectangle((0.25, 9.10), 14.5, 0.85, fc="#2F6DB5", ec="#2F6DB5"))
-    ax.text(7.5, 9.52, "无波前自适应光学闭环验证系统 · 实时监控界面（3 行 × 4 列面板）",
-            ha="center", va="center", fontsize=12, color="white", fontweight="bold")
+    _patent_rc()
+    W, H = 8.8, 7.2
+    fig, ax = new_canvas(W, H, (0, W), (0, H))
+    K = "#000000"
+    demo = _get_demo_images()
+
+    # 外框与顶部标题栏（白底黑框，黑白打印友好）
+    ax.add_patch(Rectangle((0.10, 0.08), 8.60, 7.04, fc="white", ec=K, lw=1.7, zorder=1))
+    ax.add_patch(Rectangle((0.10, 6.50), 8.60, 0.62, fc="#F2F2F2", ec=K, lw=1.5, zorder=2))
+    ax.plot([0.10, 8.70], [6.50, 6.50], color=K, lw=1.5, zorder=3)
+    ax.text(4.40, 6.81, "无波前自适应光学闭环验证系统 · 实时监控界面（3 行 × 4 列面板）",
+            ha="center", va="center", fontsize=12.0, fontweight="bold", color=K, zorder=4)
+
     titles = [
         ["大气输入相位", "DM 校正相位", "残余相位", "收敛性能曲线"],
         ["开环 焦面 PSF", "开环 离焦 PSF", "开环 扩展目标焦面", "开环 扩展目标离焦"],
         ["闭环 焦面 PSF", "闭环 离焦 PSF", "闭环 扩展目标焦面", "闭环 扩展目标离焦"],
     ]
-    w, h = 3.25, 2.28
+    w, h = 1.98, 1.90
+    gx, gy = 0.12, 0.11
+    x0, y_bot = 0.26, 0.50
+
     for r in range(3):
         for c in range(4):
-            x = 0.55 + c * (w + 0.35)
-            y = 6.55 - r * (h + 0.35)
-            ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.02,rounding_size=0.08",
-                                        fc="white", ec="#B8C0CC", lw=1.2, zorder=2))
-            ax.text(x + w / 2, y + h - 0.25, titles[r][c], ha="center", va="center",
-                    fontsize=9.6, color="#123B66", fontweight="bold", zorder=3)
+            x = x0 + c * (w + gx)
+            y = y_bot + (2 - r) * (h + gy)
+            ax.add_patch(Rectangle((x, y), w, h, fc="white", ec=K, lw=1.2, zorder=2))
+            ax.text(x + w / 2, y + h - 0.21, titles[r][c], ha="center", va="center",
+                    fontsize=10.5, fontweight="bold", color=K, zorder=5)
+            ax.plot([x, x + w], [y + h - 0.40, y + h - 0.40], color=K, lw=0.9, zorder=3)
+
             if r == 0 and c < 3:
-                # 相位图占位：伪彩色圆盘
-                axs = fig.add_axes([(x + 0.35) / 15, (y + 0.15) / 10.2, (w - 0.7) / 15, (h - 0.6) / 10.2])
-                yy, xx = np.mgrid[-1:1:80j, -1:1:80j]
+                yy, xx = np.mgrid[-1:1:120j, -1:1:120j]
                 rr = np.sqrt(xx ** 2 + yy ** 2)
+                base = 1.2 * (xx ** 2 - yy ** 2) + 0.75 * xx + 0.45 * yy
                 if c == 0:
-                    z = (xx ** 2 - yy ** 2) + 0.6 * xx + 0.4 * yy
+                    z = base
                 elif c == 1:
-                    z = -(xx ** 2 - yy ** 2) - 0.5 * xx
+                    z = -0.85 * base
                 else:
-                    z = 0.35 * (xx ** 2 - yy ** 2) + 0.2 * yy
-                z = np.where(rr <= 0.92, z, np.nan)
-                axs.imshow(z, cmap="RdBu_r", origin="lower")
+                    z = 0.22 * base
+                z = np.where(rr <= 0.95, z, np.nan)
+                axs = ax.inset_axes([x + 0.34, y + 0.06, 1.30, 1.30], transform=ax.transData)
+                axs.imshow(z, cmap="gray", vmin=-1.6, vmax=1.6, origin="lower", extent=(-1, 1, -1, 1))
+                axs.add_patch(Circle((0, 0), 0.95, fill=False, ec=K, lw=0.8))
+                axs.set_xlim(-1, 1)
+                axs.set_ylim(-1, 1)
                 axs.axis("off")
             elif r == 0 and c == 3:
-                axs = fig.add_axes([(x + 0.3) / 15, (y + 0.15) / 10.2, (w - 0.55) / 15, (h - 0.55) / 10.2])
+                axs = ax.inset_axes([x + 0.36, y + 0.30, w - 0.47, 1.08], transform=ax.transData)
                 t = np.linspace(0, 60, 61)
-                axs.plot(t, 0.35 * np.exp(-t / 12) + 0.04, color=C_BLUE, lw=1.8, label="抗发散")
-                axs.plot(t, 0.35 * np.exp(-t / 30) + 0.10 + 0.03 * np.sin(t / 3), color=C_ORANGE, lw=1.5, ls="--", label="开环数据")
-                axs.set_xlabel("帧", fontsize=6.5); axs.set_ylabel("RMS (λ)", fontsize=6.5)
-                axs.tick_params(labelsize=6)
-                axs.legend(fontsize=5.5, loc="upper right")
-                axs.set_ylim(0, 0.42)
+                y1 = 0.35 * np.exp(-t / 12) + 0.04
+                y2 = 0.35 * np.exp(-t / 30) + 0.10 + 0.03 * np.sin(t / 3)
+                axs.plot(t, y1, color=K, lw=1.8, ls="-")
+                axs.plot(t, y2, color=K, lw=1.4, ls="--")
+                axs.text(62.0, y1[-1], "闭环", fontsize=8.5, va="center", ha="left", color=K)
+                axs.text(62.0, y2[-1] + 0.01, "开环", fontsize=8.5, va="center", ha="left", color=K)
+                axs.set_xlim(0, 80)
+                axs.set_ylim(0, 0.44)
+                axs.set_xticks([0, 30, 60])
+                axs.set_yticks([0.0, 0.2, 0.4])
+                axs.set_xlabel("帧", fontsize=9.0, labelpad=1)
+                axs.set_ylabel("RMS (λ)", fontsize=8.5, labelpad=1.5)
+                axs.tick_params(labelsize=8, width=0.9, length=2.5, pad=1)
+                for sp in ("top", "right"):
+                    axs.spines[sp].set_visible(False)
+                axs.spines["left"].set_linewidth(1.0)
+                axs.spines["bottom"].set_linewidth(1.0)
             else:
-                # 图像占位：中心亮斑 / 十字
-                axs = fig.add_axes([(x + 0.45) / 15, (y + 0.12) / 10.2, (w - 0.9) / 15, (h - 0.55) / 10.2])
-                yy, xx = np.mgrid[-1:1:64j, -1:1:64j]
-                if "扩展目标" in titles[r][c]:
-                    img = np.exp(-((xx - 0.1) ** 2 + (yy - 0.1) ** 2) / 0.02)
-                    img += 0.8 * (np.exp(-(xx ** 2) / 0.008) * (np.abs(yy) < 0.55)
-                                  + np.exp(-(yy ** 2) / 0.008) * (np.abs(xx) < 0.55))
+                if r == 1 and c < 2:
+                    im = demo["open_psf"]
+                elif r == 1 and c >= 2:
+                    im = demo["open_cross"]
+                elif r == 2 and c < 2:
+                    im = demo["closed_psf"]
                 else:
-                    img = np.exp(-(xx ** 2 + yy ** 2) / 0.04)
-                axs.imshow(img, cmap="inferno", origin="lower")
-                axs.axis("off")
-    ax.text(7.5, 0.62, "逐帧抓取画布内容，经 FFmpeg 编码为 H.264 监控视频（30 fps），同时输出收敛曲线与全流程相位 / 成像统计数据",
-            ha="center", va="center", fontsize=9.2, color=C_GRAY)
-    return save(fig, "fig07.png")
+                    im = demo["closed_cross"]
+                axs = ax.inset_axes([x + 0.31, y + 0.06, 1.36, 1.36], transform=ax.transData)
+                axs.imshow(np.power(np.asarray(im, dtype=float) / 255.0, 0.85),
+                           cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+                axs.set_xticks([])
+                axs.set_yticks([])
+                for sp in axs.spines.values():
+                    sp.set_visible(True)
+                    sp.set_color(K)
+                    sp.set_linewidth(1.0)
 
+    ax.text(4.40, 0.29,
+            "注：逐帧抓取画布并经 FFmpeg 编码为 H.264 视频（30 fps），同步输出收敛曲线与相位统计数据。",
+            ha="center", va="center", fontsize=10.0, color=K, zorder=5)
+    return save_bw(fig, "fig07.png")
 
 # ---------------------------------------------------------------------------
 # 图 8 DM 映射精度验证
