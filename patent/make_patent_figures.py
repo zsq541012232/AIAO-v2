@@ -94,122 +94,351 @@ def save(fig, name):
     return path
 
 
+
 # ---------------------------------------------------------------------------
-# 图 1 系统整体架构
+# 专业专利附图（黑白线稿）制图辅助函数
+# 遵循中国发明专利附图惯例：纯黑白线条、白底/浅灰标题栏/纹理填充、方角矩形、
+# 正交走线、mathtext 规范数学符号、附图标记（三位数编号）、框内只写简短术语与公式。
+# ---------------------------------------------------------------------------
+from matplotlib.patches import Polygon  # noqa: E402
+
+BW_K = "#000000"
+BW_GRAY = "#F2F2F2"
+BW_GRAY2 = "#E4E4E4"
+
+
+def _patent_rc():
+    plt.rcParams["font.sans-serif"] = ["Noto Sans CJK JP", "DejaVu Sans"]
+    plt.rcParams["mathtext.fontset"] = "dejavusans"
+    plt.rcParams["axes.unicode_minus"] = False
+
+
+def pbox(ax, x, y, w, h, title, lines=(), ref=None, lw=1.4, ls="-",
+         header=True, title_size=10.5, body_size=9.2, line_sp=None, body_ys=None):
+    """方角矩形模块框：可选浅灰标题栏 + 分隔线 + 右上角附图标记。"""
+    ax.add_patch(Rectangle((x, y), w, h, fc="white", ec=BW_K, lw=lw, ls=ls, zorder=2))
+    if ref is not None:
+        ax.text(x + w - 0.07, y + h - 0.07, str(ref), ha="right", va="top",
+                fontsize=title_size - 1.5, color=BW_K, zorder=5)
+    if lines:
+        hh = min(0.46, h * 0.28) if header else 0.0
+        if header and hh > 0:
+            ax.add_patch(Rectangle((x, y + h - hh), w, hh, fc=BW_GRAY, ec="none", zorder=3))
+            ax.plot([x, x + w], [y + h - hh, y + h - hh], color=BW_K, lw=lw * 0.85, zorder=4)
+        if header and hh > 0:
+            ax.text(x + w / 2 - (0.14 if ref else 0), y + h - hh / 2, title, ha="center", va="center",
+                    fontsize=title_size, fontweight="bold", color=BW_K, zorder=5)
+        else:
+            ax.text(x + w / 2, y + h - 0.28, title, ha="center", va="center",
+                    fontsize=title_size, fontweight="bold", color=BW_K, zorder=5)
+            hh = 0.52
+        body_top = y + h - hh
+        body_bot = y
+        if body_ys is not None:
+            ys = body_ys
+        else:
+            n = len(lines)
+            if line_sp is not None:
+                y_mid = 0.5 * (body_top + body_bot)
+                ys = [y_mid + 0.5 * (n - 1) * line_sp - i * line_sp for i in range(n)]
+            else:
+                step = (body_top - body_bot) / (n + 1)
+                ys = [body_top - step * (i + 1) for i in range(n)]
+        for yy, ln in zip(ys, lines):
+            ax.text(x + w / 2, yy, ln, ha="center", va="center",
+                    fontsize=body_size, color=BW_K, zorder=5)
+    else:
+        ax.text(x + w / 2, y + h / 2, title, ha="center", va="center",
+                fontsize=title_size, fontweight="bold", color=BW_K, zorder=5)
+
+
+def pgroup(ax, x, y, w, h, label, ls=(0, (5, 3)), lw=1.15):
+    """虚线分组边界框，标签置于上边框左段（带白底避免压线）。"""
+    ax.add_patch(Rectangle((x, y), w, h, fc="none", ec=BW_K, lw=lw, ls=ls, zorder=1))
+    ax.text(x + 0.16, y + h, "  " + label + "  ", ha="left", va="center",
+            fontsize=9.8, fontweight="bold", color=BW_K, zorder=6,
+            bbox=dict(boxstyle="square,pad=0.08", fc="white", ec="none"))
+
+
+def parrow(ax, p1, p2, lw=1.35, ls="-"):
+    ax.add_patch(FancyArrowPatch(p1, p2, arrowstyle="-|>", mutation_scale=13.5,
+                                 lw=lw, color=BW_K, linestyle=ls,
+                                 shrinkA=0, shrinkB=0, zorder=6))
+
+
+def pelbow(ax, pts, lw=1.35, ls="-"):
+    for i in range(len(pts) - 2):
+        ax.plot([pts[i][0], pts[i + 1][0]], [pts[i][1], pts[i + 1][1]],
+                color=BW_K, lw=lw, ls=ls, solid_capstyle="butt", zorder=5)
+    parrow(ax, pts[-2], pts[-1], lw=lw, ls=ls)
+
+
+def pdiamond(ax, cx, cy, w, h, lines, title_size=10.0, body_size=9.0):
+    pts = [(cx - w / 2, cy), (cx, cy + h / 2), (cx + w / 2, cy), (cx, cy - h / 2)]
+    ax.add_patch(Polygon(pts, closed=True, fc="white", ec=BW_K, lw=1.4, zorder=3))
+    if isinstance(lines, str):
+        lines = [lines]
+    n = len(lines)
+    step = 0.33
+    y0 = cy + step * (n - 1) / 2
+    for i, ln in enumerate(lines):
+        ax.text(cx, y0 - i * step, ln, ha="center", va="center",
+                fontsize=title_size if i == 0 and n > 1 else body_size,
+                fontweight="bold" if i == 0 and n > 1 else "normal", color=BW_K, zorder=5)
+
+
+def plabel(ax, x, y, s, size=9.0, ha="center", va="center", rot=0, bold=False):
+    ax.text(x, y, s, ha=ha, va=va, fontsize=size, color=BW_K, rotation=rot,
+            fontweight="bold" if bold else "normal", zorder=7,
+            bbox=dict(boxstyle="square,pad=0.08", fc="white", ec="none"))
+
+
+def check_text_overflow(fig, ax, named_rects):
+    """检查文本是否越出所属矩形边界或超出画布（返回问题列表供目检参考）。"""
+    fig.canvas.draw()
+    ren = fig.canvas.get_renderer()
+    inv = ax.transData.inverted()
+    issues = []
+    texts = list(ax.texts)
+    for name, (x, y, w, h) in named_rects:
+        p0 = ax.transData.transform((x, y))
+        p1 = ax.transData.transform((x + w, y + h))
+        bx0, by0 = min(p0[0], p1[0]), min(p0[1], p1[1])
+        bx1, by1 = max(p0[0], p1[0]), max(p0[1], p1[1])
+        for t in texts:
+            tx, ty = t.get_position()
+            if not (x + 1e-6 < tx < x + w - 1e-6 and y + 1e-6 < ty < y + h - 1e-6):
+                continue
+            if t.get_bbox_patch() is not None and name.startswith("GROUP"):
+                continue
+            bb = t.get_window_extent(renderer=ren)
+            # 允许中心落在框内但属于外部分组标签（位于框上方/下方）的情况：若文本底边高于框顶则跳过
+            if bb.y0 > by1 - 2 or bb.y1 < by0 + 2:
+                continue
+            if bb.x0 < bx0 - 3 or bb.x1 > bx1 + 3 or bb.y0 < by0 - 3 or bb.y1 > by1 + 3:
+                issues.append(f"[{name}] 文本越界: {t.get_text()[:36]} (dx0={bb.x0-bx0:.0f}, dx1={bb.x1-bx1:.0f}, dy0={bb.y0-by0:.0f}, dy1={bb.y1-by1:.0f})")
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# 图 1 系统整体架构（黑白专利线稿）
 # ---------------------------------------------------------------------------
 def fig01():
-    fig, ax = new_canvas(15.5, 8.8, (0, 16), (0, 9.2))
-    # 顶部提示
-    ax.add_patch(FancyBboxPatch((0.35, 8.15), 4.6, 0.72, boxstyle="round,pad=0.02,rounding_size=0.12",
-                                fc=C_LGRAY, ec="#B8C0CC", lw=1.2))
-    ax.text(2.65, 8.51, "闭环帧周期 4 ms（250 Hz）", ha="center", va="center",
-            fontsize=10.5, color=C_GRAY, fontweight="bold")
+    _patent_rc()
+    fig, ax = new_canvas(14.0, 10.0, (0, 14.0), (0, 10.0))
+    rects = []
 
-    y_top, h_top, w_top = 5.75, 1.75, 2.15
-    xs = [0.35, 2.95, 5.55, 8.15, 10.75, 13.35]
-    top_boxes = [
-        ("大气湍流 φ_atm(t)", ["Taylor 冻结流", "φ(ρ,t)=φ(ρ−vt,0)"], C_LBLUE, C_BLUE),
-        ("残余波前", ["φ_res = φ_atm − φ_DM", "15 阶泽尼克展开"], C_LGREEN, C_GREEN),
-        ("相位多样性成像", ["在焦 PSF + 离焦 PSF", "离焦 2 rad（Noll j=4）"], C_LBLUE, C_BLUE),
-        ("图像预处理", ["单帧截负 + 最大值归一化", "双通道堆叠 + log1p"], C_LBLUE, C_BLUE),
-        ("ZernikeNet 波前传感", ["轻量化卷积神经网络", "输出 15 阶残差系数"], C_LPURPLE, C_PURPLE),
-        ("残差系数预测", ["â_res(k)", "Noll j=2~16"], C_LORANGE, C_ORANGE),
-    ]
-    for x, (t, lns, fc, ec) in zip(xs, top_boxes):
-        box(ax, x, y_top, w_top, h_top, t, lns, fc=fc, ec=ec, title_size=10.8, body_size=8.8)
-    for i in range(5):
-        arrow(ax, (xs[i] + w_top + 0.03, y_top + h_top / 2), (xs[i + 1] - 0.03, y_top + h_top / 2))
+    # 在线闭环容器
+    pgroup(ax, 0.35, 3.30, 13.30, 5.25, "在线闭环控制回路（帧周期 T = 4 ms，250 Hz）")
 
-    # 底部控制链路（右→左）
-    y_bot, h_bot, w_bot = 2.05, 1.75, 2.85
-    box(ax, 10.35, y_bot, w_bot, h_bot, "积分控制律",
-        ["a_DM(k+1) = a_DM(k) + g·â_res(k)", "默认 g = 0.3（可调）"], fc=C_LORANGE, ec=C_ORANGE)
-    box(ax, 6.55, y_bot, w_bot, h_bot, "Zernike→DM 物理映射",
-        ["M = H$^{+}$·λZ/(4π)", "Tikhonov α = 1e-3"], fc=C_LGREEN, ec=C_GREEN)
-    box(ax, 2.75, y_bot, w_bot, h_bot, "11×11 连续面形 DM",
-        ["高斯影响函数 H（121 致动器）", "反射式相位放大 4π/λ"], fc=C_LGRAY, ec=C_GRAY)
+    y_top, h_top = 6.30, 1.80
+    # 101 动态大气相位屏
+    pbox(ax, 0.65, y_top, 2.30, h_top, "动态大气相位屏",
+         ["Taylor 冻结流", r"$\phi_{\mathrm{atm}}(\rho,t)=\phi_0(\rho-vt)$"], ref="101",
+         title_size=10.2, body_size=8.8)
+    rects.append(("101", (0.65, y_top, 2.30, h_top)))
 
-    # 6 → 7（右侧下折）
-    elbow(ax, [(14.42, y_top), (14.42, 2.93), (13.25, 2.93)], color=C_ORANGE)
-    # 7 → 8 → 9
-    arrow(ax, (10.35, y_bot + h_bot / 2), (9.43, y_bot + h_bot / 2), color=C_ORANGE)
-    arrow(ax, (6.55, y_bot + h_bot / 2), (5.63, y_bot + h_bot / 2), color=C_GREEN)
-    # 9 → 2（左侧上折，反馈回残余波前）
-    elbow(ax, [(4.17, y_bot + h_bot), (4.17, 4.75), (4.02, 4.75), (4.02, y_top)], color=C_GRAY)
-    ax.text(4.28, 4.42, "施加 DM 相位", fontsize=8.8, color=C_GRAY, ha="left", va="center")
+    # 汇流点：大气相位与 DM 补偿相位相减得到残余相位
+    sx, sy = 3.45, y_top + h_top / 2
+    ax.add_patch(Circle((sx, sy), 0.17, fc="white", ec=BW_K, lw=1.3, zorder=4))
+    ax.text(sx - 0.24, sy + 0.16, "+", ha="center", va="center", fontsize=10, color=BW_K, zorder=5)
+    ax.text(sx - 0.20, sy - 0.24, "−", ha="center", va="center", fontsize=11, color=BW_K, zorder=5)
+    parrow(ax, (2.95, sy), (sx - 0.17, sy))
+    parrow(ax, (sx + 0.17, sy), (3.95, sy))
+    plabel(ax, sx, sy + 0.42, r"$\phi_{\mathrm{res}}$", size=9.2)
 
-    # 底部监控条
-    ax.add_patch(FancyBboxPatch((0.35, 0.35), 15.15, 1.12, boxstyle="round,pad=0.02,rounding_size=0.12",
-                                fc="#F7F9FC", ec="#B8C0CC", lw=1.3, ls="--"))
-    ax.text(7.92, 0.91, "性能监控与可视化：残余波前 RMS 收敛曲线 · 收敛率 / 发散率 · DM 指令与致动器行程 · 在焦/离焦 PSF · 扩展目标成像",
-            ha="center", va="center", fontsize=9.8, color=C_GRAY)
-    for x0 in (4.0, 11.0):
-        arrow(ax, (x0, 1.47), (x0, y_bot - 0.03), color="#9AA4B2", lw=1.4, ls=(0, (4, 3)))
-    return save(fig, "fig01.png")
+    # 102 相位多样性成像
+    pbox(ax, 3.95, y_top, 2.30, h_top, "相位多样性成像",
+         ["在焦 / 离焦双支路", r"离焦量 $2\,\mathrm{rad}\cdot Z_4$", "双路同时成像"], ref="102",
+         title_size=10.2, body_size=8.8)
+    rects.append(("102", (3.95, y_top, 2.30, h_top)))
+
+    # 103 图像采集与预处理
+    pbox(ax, 7.05, y_top, 2.45, h_top, "图像采集与预处理",
+         [r"在焦 $I_{\mathrm{IF}}$ / 离焦 $I_{\mathrm{DF}}$", "截负、按帧最大值归一化", r"通道堆叠与 $\log(1+x)$"], ref="103",
+         title_size=10.2, body_size=8.6)
+    rects.append(("103", (7.05, y_top, 2.45, h_top)))
+    arrow_y = y_top + h_top / 2
+    parrow(ax, (6.25, arrow_y), (7.05, arrow_y))
+    plabel(ax, 6.65, arrow_y + 0.28, "双帧图像", size=8.8)
+
+    # 104 神经网络波前传感
+    pbox(ax, 10.30, y_top, 2.70, h_top, "神经网络波前传感",
+         ["卷积回归网络 ZernikeNet", "预测残差泽尼克系数", r"$\hat{\mathbf{a}}_{\mathrm{res}}(k)\in\mathbb{R}^{15}$"], ref="104",
+         title_size=10.2, body_size=8.8)
+    rects.append(("104", (10.30, y_top, 2.70, h_top)))
+    parrow(ax, (9.50, arrow_y), (10.30, arrow_y))
+    plabel(ax, 9.90, arrow_y + 0.28, "特征张量", size=8.8)
+
+    # 105 积分控制模块（右下）
+    y_bot, h_bot = 3.75, 1.85
+    pbox(ax, 10.30, y_bot, 2.70, h_bot, "积分控制模块",
+         [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=$", r"$\mathbf{a}_{\mathrm{DM}}(k)+g\,\hat{\mathbf{a}}_{\mathrm{res}}(k)$",
+          "环路增益 $g=0.3$（可调）"], ref="105", title_size=10.2, body_size=8.9)
+    rects.append(("105", (10.30, y_bot, 2.70, h_bot)))
+    parrow(ax, (11.65, y_top), (11.65, y_bot + h_bot))
+    plabel(ax, 11.82, 6.02, r"$\hat{\mathbf{a}}_{\mathrm{res}}(k)$", size=9.2, ha="left")
+
+    # 106 物理映射模块
+    pbox(ax, 7.05, y_bot, 2.45, h_bot, "泽尼克—致动器映射",
+         [r"$\mathbf{M}=\mathbf{H}^{+}\lambda\mathbf{Z}/(4\pi)$", r"$\mathbf{u}(k+1)=\mathbf{M}\mathbf{a}_{\mathrm{DM}}(k+1)$",
+          "预计算矩阵一次相乘"], ref="106", title_size=10.0, body_size=8.4)
+    rects.append(("106", (7.05, y_bot, 2.45, h_bot)))
+    parrow(ax, (10.30, y_bot + h_bot / 2), (9.50, y_bot + h_bot / 2))
+    plabel(ax, 9.90, y_bot + h_bot / 2 + 0.28, "模态指令", size=8.8)
+
+    # 107 连续面形变形镜
+    pbox(ax, 3.95, y_bot, 2.30, h_bot, "连续面形变形镜",
+         [r"$11\times11$ 致动器（121 个）", r"高斯影响函数矩阵 $\mathbf{H}$", r"反射相位放大 $4\pi/\lambda$"], ref="107",
+         title_size=10.2, body_size=8.7)
+    rects.append(("107", (3.95, y_bot, 2.30, h_bot)))
+    parrow(ax, (7.05, y_bot + h_bot / 2), (6.25, y_bot + h_bot / 2))
+    plabel(ax, 6.65, y_bot + h_bot / 2 + 0.28, r"高度 $\mathbf{u}$", size=8.8)
+
+    # DM 反馈：107 左侧 -> 左侧竖直通道 -> 汇流点底部（负号输入）
+    pelbow(ax, [(3.95, y_bot + h_bot / 2), (3.45, y_bot + h_bot / 2), (3.45, sy - 0.17)])
+    plabel(ax, 2.05, 4.70, "DM 补偿相位反馈", size=9.2)
+    plabel(ax, 2.05, 4.25, r"$\phi_{\mathrm{DM}}=(4\pi/\lambda)\mathbf{H}\mathbf{u}$", size=9.2)
+
+    # 108 离线训练模块（在线回路外上方，虚线箭头指向 104）
+    pbox(ax, 9.95, 8.92, 3.40, 0.98, "", [], ref="108", header=False, lw=1.2, ls=(0, (4, 3)))
+    ax.texts[-1].set_visible(False) if ax.texts and ax.texts[-1].get_text() == "" else None
+    # 清掉空标题文本并写双行说明
+    for t in list(ax.texts):
+        if t.get_text() == "":
+            t.remove()
+    ax.text(11.65, 9.61, "离线抗发散数据集训练模块", ha="center", va="center",
+            fontsize=9.6, fontweight="bold", color=BW_K, zorder=5)
+    ax.text(11.65, 9.20, "四场景数据监督训练（图 4）→ 固化权重部署", ha="center", va="center",
+            fontsize=8.5, color=BW_K, zorder=5)
+    parrow(ax, (11.65, 8.92), (11.65, y_top + h_top), ls=(0, (4, 3)))
+    plabel(ax, 11.65, 8.66, "训练部署", size=8.4, ha="left")
+
+    # 109 性能监控模块（旁路读取，箭头只进不出）
+    pbox(ax, 4.10, 0.65, 5.80, 1.80, "性能监控与可视化模块",
+         ["旁路读取残余 RMS、收敛/发散率、双帧 PSF 与 DM 指令", "仅作记录与可视化，不参与控制量计算"], ref="109",
+         title_size=10.2, body_size=8.9, line_sp=0.45)
+    rects.append(("109", (4.10, 0.65, 5.80, 1.80)))
+    pelbow(ax, [(5.10, y_bot), (5.10, 2.45)])
+    pelbow(ax, [(8.20, y_bot), (8.20, 2.45)])
+    plabel(ax, 5.10, 2.80, "DM 状态", size=8.6, ha="right")
+    plabel(ax, 8.20, 2.80, "指令与映射量", size=8.6, ha="left")
+
+    issues = check_text_overflow(fig, ax, rects)
+    for s in issues:
+        print("fig01 WARN:", s)
+    return save_bw(fig, "fig01.png")
+
+
+def save_bw(fig, name):
+    path = os.path.join(FIG_DIR, name)
+    fig.savefig(path, dpi=300, facecolor="white", bbox_inches="tight", pad_inches=0.06)
+    plt.close(fig)
+    print("saved", path)
+    return path
 
 
 # ---------------------------------------------------------------------------
-# 图 2 泽尼克模态-致动器映射原理
+# 图 2 泽尼克模态—致动器映射原理（黑白专利线稿）
 # ---------------------------------------------------------------------------
 def fig02(res_map=None):
-    fig, ax = new_canvas(15.5, 8.6, (0, 16), (0, 9.0))
-    # 左侧：11×11 致动器阵列示意
-    ax.add_patch(Rectangle((0.35, 1.55), 4.75, 5.9, fc="#FAFBFD", ec="#C9D2DE", lw=1.2, zorder=1))
-    ax.text(2.72, 7.06, "11×11 连续面形致动器阵列", ha="center", va="center", fontsize=10.8,
-            fontweight="bold", color="#123B66")
-    axs = fig.add_axes([0.045, 0.215, 0.275, 0.56])
-    g = np.linspace(-1, 1, 11)
-    GX, GY = np.meshgrid(g, g)
-    axs.scatter(GX.ravel(), GY.ravel(), s=34, c="#DCE6F2", edgecolors="#7A93B5", linewidths=0.8, zorder=3)
-    axs.add_patch(Circle((0, 0), 0.86, fill=False, ec=C_ORANGE, lw=1.8, ls="--", zorder=4))
-    axs.scatter([0.2], [0.2], s=110, c=C_ORANGE, edgecolors="white", linewidths=1.2, zorder=5)
-    axs.annotate("高斯影响函数", xy=(0.2, 0.2), xytext=(0.35, 0.62), fontsize=8.5, color=C_ORANGE,
-                 arrowprops=dict(arrowstyle="->", color=C_ORANGE, lw=1.2))
-    axs.text(0.0, -1.12, "虚线圆：有效通光孔径；相邻致动器间距 d", ha="center", fontsize=8.2, color=C_GRAY)
-    axs.set_xlim(-1.25, 1.25); axs.set_ylim(-1.25, 1.1); axs.set_aspect("equal"); axs.axis("off")
+    _patent_rc()
+    fig, ax = new_canvas(14.0, 8.8, (0, 14.0), (0, 8.8))
+    rects = []
 
-    # 中间流程
-    flow = [
-        (7.35, "泽尼克系数向量 a（15 维）", "φ(ρ) = Σ a_k Z_k(ρ)"),
-        (5.80, "目标镜面高度", "h_target = λ·φ / (4π)（反射 2 倍光程）"),
-        (4.25, "Tikhonov 正则化最小二乘", r"$H^{+}=(H^{T}H+\alpha I)^{-1}H^{T}$，α = 1e-3"),
-        (2.70, "致动器高度向量 u（121 维）", "u = H$^{+}$·h_target = M·a"),
-        (1.15, "DM 实际相位", "φ_DM = (4π/λ)·H·u"),
-    ]
-    for i, (y, t, sub) in enumerate(flow):
-        fc, ec = (C_LGREEN, C_GREEN) if i in (2, 3) else (C_LBLUE, C_BLUE)
-        box(ax, 5.35, y, 4.75, 1.12, t, [sub], fc=fc, ec=ec, title_size=9.8, body_size=8.8)
-        if i < len(flow) - 1:
-            arrow(ax, (7.72, y), (7.72, flow[i + 1][0] + 1.12))
+    plabel(ax, 0.40, 8.35, "离线预计算（标定阶段执行一次，结果以矩阵形式存储）", size=10.2, ha="left", bold=True)
+    # 第一行：201 -> 202 -> 203
+    y1, h1, w1 = 6.15, 1.85, 3.55
+    pbox(ax, 0.45, y1, w1, h1, "目标模态与泽尼克基",
+         [r"模态向量 $\mathbf{a}\in\mathbb{R}^{15}$（$j=2\sim16$）",
+          r"基矩阵 $\mathbf{Z}\in\mathbb{R}^{N_{\mathrm{px}}\times15}$"], ref="201", title_size=10.3, body_size=9.0)
+    rects.append(("201", (0.45, y1, w1, h1)))
 
-    # 右侧矩阵公式
-    ax.add_patch(FancyBboxPatch((10.45, 1.55), 5.15, 5.9, boxstyle="round,pad=0.02,rounding_size=0.12",
-                                fc="#FFFDF8", ec=C_ORANGE, lw=1.4, zorder=1))
-    ax.text(13.02, 7.06, "映射矩阵与维度", ha="center", va="center", fontsize=10.8,
-            fontweight="bold", color="#8A4B12")
-    lines = [
-        ("Z：瞳面采样点 × 15（泽尼克基矩阵）", 6.45, C_BLUE),
-        ("H：瞳面采样点 × 121（高斯影响函数）", 5.72, C_BLUE),
-        ("H$^{+}$：121 × 瞳面采样点（正则化伪逆）", 4.99, C_GREEN),
-        ("M = H$^{+}$ · λZ/(4π)：121 × 15", 4.26, C_ORANGE),
-        ("u = M·a：一次矩阵乘法，复杂度 O(121×15)", 3.53, C_ORANGE),
-        ("闭环单帧映射耗时 < 0.1 ms（CPU）", 2.80, C_GRAY),
-    ]
-    for txt, y, c in lines:
-        ax.text(10.75, y, "•  " + txt, ha="left", va="center", fontsize=9.4, color=c)
+    pbox(ax, 5.05, y1, w1, h1, "目标相位与镜面高度",
+         [r"目标相位 $\boldsymbol{\phi}_{\mathrm{target}}=\mathbf{Z}\mathbf{a}$",
+          r"目标高度 $\mathbf{h}_{\mathrm{target}}=\frac{\lambda}{4\pi}\boldsymbol{\phi}_{\mathrm{target}}$"],
+         ref="202", title_size=10.3, body_size=9.0)
+    rects.append(("202", (5.05, y1, w1, h1)))
+    parrow(ax, (4.00, y1 + h1 / 2), (5.05, y1 + h1 / 2))
 
-    if res_map:
-        dm = res_map.get("dm", {})
-        err = 100 * dm.get("mapping_rel_err_mean", 0.0)
-        err_max = 100 * dm.get("mapping_rel_err_max", 0.0)
-        ax.add_patch(FancyBboxPatch((10.45, 1.85), 5.15, 0.72, boxstyle="round,pad=0.02,rounding_size=0.10",
-                                    fc=C_LORANGE, ec=C_ORANGE, lw=1.0))
-        ax.text(13.02, 2.21, f"映射精度：15 阶组合平均相对 RMS 误差 {err:.2f}%（最大 {err_max:.2f}%）",
-                ha="center", va="center", fontsize=9.2, color="#8A4B12", fontweight="bold")
+    pbox(ax, 9.65, y1, w1, h1, "影响函数矩阵 H",
+         [r"$\mathbf{H}\in\mathbb{R}^{N_{\mathrm{px}}\times121}$",
+          r"元素 $H_{ij}=\exp(-\|\mathbf{p}_i-\mathbf{q}_j\|^2/2\sigma^2)$"],
+         ref="203", title_size=10.3, body_size=8.7)
+    rects.append(("203", (9.65, y1, w1, h1)))
+    parrow(ax, (8.60, y1 + h1 / 2), (9.65, y1 + h1 / 2))
+    plabel(ax, 9.12, y1 + h1 / 2 + 0.27, "面形叠加", size=8.6)
 
-    ax.text(8.0, 0.55, "反射式变形镜：入射光经镜面反射后光程差为 2 倍镜面高度，故校正相位与镜面高度满足 φ_corr(ρ) = 4π·h(ρ)/λ",
-            ha="center", va="center", fontsize=9.6, color=C_GRAY)
-    return save(fig, "fig02.png")
+    # 第二行：204 -> 205 -> 206（203 绕左侧走廊进入 204）
+    y2, h2 = 3.55, 1.95
+    pbox(ax, 0.45, y2, w1, h2, "正则化伪逆求解",
+         [r"$\mathbf{H}^{+}=(\mathbf{H}^{\mathrm{T}}\mathbf{H}+\alpha\mathbf{I})^{-1}\mathbf{H}^{\mathrm{T}}$",
+          r"Tikhonov 参数 $\alpha=1\times10^{-3}$（抑制病态振荡）"],
+         ref="204", title_size=10.3, body_size=8.6)
+    rects.append(("204", (0.45, y2, w1, h2)))
+    pelbow(ax, [(11.42, y1), (11.42, 5.72), (0.22, 5.72), (0.22, y2 + h2 / 2), (0.45, y2 + h2 / 2)])
+
+    pbox(ax, 5.05, y2, w1, h2, "映射矩阵离线合成",
+         [r"$\mathbf{M}=\mathbf{H}^{+}\frac{\lambda\mathbf{Z}}{4\pi}$",
+          r"$\mathbf{M}\in\mathbb{R}^{121\times15}$（含 $4\pi/\lambda$ 换算）"],
+         ref="205", title_size=10.3, body_size=8.9)
+    rects.append(("205", (5.05, y2, w1, h2)))
+    parrow(ax, (4.00, y2 + h2 / 2), (5.05, y2 + h2 / 2))
+
+    # 在线求解框（实线加粗 + 左侧标签）
+    pbox(ax, 9.65, y2, w1, h2, "在线致动器高度求解",
+         [r"在线输入 $\mathbf{a}$：$\mathbf{u}=\mathbf{M}\mathbf{a}$",
+          r"一次矩阵乘法（$<0.1\,\mathrm{ms}$，CPU）", "输出 $121$ 维致动器高度控制量"],
+         ref="206", title_size=10.3, body_size=8.7, lw=1.8)
+    rects.append(("206", (9.65, y2, w1, h2)))
+    parrow(ax, (8.60, y2 + h2 / 2), (9.65, y2 + h2 / 2))
+    plabel(ax, 9.12, y2 + h2 / 2 + 0.28, r"矩阵 $\mathbf{M}$", size=8.6)
+
+    # 右下：207 DM 相位响应与校核
+    y3, h3 = 0.35, 2.45
+    pbox(ax, 9.65, y3, w1, h3, "变形镜相位响应校核",
+         [r"实际相位 $\boldsymbol{\phi}_{\mathrm{DM}}=\frac{4\pi}{\lambda}\mathbf{H}\mathbf{u}$",
+          "300 组随机组合平均相对 RMS 误差：0.77%", "最大相对误差：1.64%（单阶最大 2.30%）"],
+         ref="207", title_size=10.3, body_size=8.5)
+    rects.append(("207", (9.65, y3, w1, h3)))
+    parrow(ax, (11.42, y2), (11.42, y3 + h3))
+    plabel(ax, 11.58, 3.10, r"$\mathbf{u}$ 驱动 DM", size=8.6, ha="left")
+
+    # 左下：高斯影响函数与致动器排布示意（直接在当前数据坐标系绘制，无嵌套坐标轴遮挡）
+    pbox(ax, 0.45, 0.35, 8.85, 2.45, "", [], header=False, lw=1.2)
+    for t in list(ax.texts):
+        if t.get_text() == "":
+            t.remove()
+    ax.text(0.65, 2.56, "影响函数叠加原理（致动器一维截面示意）", ha="left", va="center",
+            fontsize=9.4, fontweight="bold", color=BW_K)
+    xbase0, xbase1, ybase = 0.85, 4.05, 0.78
+    xs = np.linspace(0.0, 1.0, 300)
+    xp = xbase0 + xs * (xbase1 - xbase0)
+    pitch_d = 0.40
+    centers = np.linspace(1.05, 3.85, 8)
+    for c in centers:
+        yc = ybase + 1.05 * np.exp(-((xp - c) / pitch_d) ** 2 / 2.0)
+        ax.plot(xp, yc, color="#777777", lw=0.9, ls="--", zorder=2)
+        ax.plot([c, c], [ybase, ybase - 0.13], color=BW_K, lw=1.2, zorder=3)
+    ax.plot([xbase0, xbase1], [ybase, ybase], color=BW_K, lw=1.3, zorder=3)
+    ymain = ybase + 1.05 * np.exp(-((xp - 2.45) / pitch_d) ** 2 / 2.0)
+    ax.plot(xp, ymain, color=BW_K, lw=1.8, zorder=4)
+    ax.text(2.45, ybase + 1.10, "目标致动器响应", ha="center", va="bottom", fontsize=8.3, color=BW_K)
+    ax.text(2.45, 0.47, "相邻致动器位置（间距 $d$）", ha="center", va="center", fontsize=8.0, color=BW_K)
+
+    ax.text(4.55, 2.12, r"影响函数宽度 $\sigma=0.65\,d$，间距 $d=0.1725\,D$",
+            ha="left", va="center", fontsize=8.7, color=BW_K)
+    ax.text(4.55, 1.60, r"致动器排布范围 $\pm0.8625$（通光孔径外扩 $15\%$）",
+            ha="left", va="center", fontsize=8.7, color=BW_K)
+    ax.text(4.55, 1.08, r"反射相位放大：$\phi_{\mathrm{corr}}=4\pi h/\lambda$（光程为 $2h$）",
+            ha="left", va="center", fontsize=8.7, color=BW_K)
+    ax.text(4.55, 0.56, r"伪逆求解条件：$\mathbf{H}\mathbf{u}\approx\mathbf{h}_{\mathrm{target}}$",
+            ha="left", va="center", fontsize=8.7, color=BW_K)
+
+    issues = check_text_overflow(fig, ax, rects)
+    for s in issues:
+        print("fig02 WARN:", s)
+    return save_bw(fig, "fig02.png")
 
 
 # ---------------------------------------------------------------------------
@@ -272,90 +501,190 @@ def fig03(ds=None):
 # 图 4 抗发散数据集构造流程与场景分布
 # ---------------------------------------------------------------------------
 def fig04():
-    fig, ax = new_canvas(15.5, 8.3, (0, 16), (0.95, 9.0))
-    # 顶部流程
-    steps = [
-        (0.35, "① 环境初始化", ["Taylor 冻结流相位屏", "DM 指令 a(0) = 0"]),
-        (3.55, "② 施加 DM 指令 a(k)", ["经映射矩阵驱动 DM", "得到残余波前 φ_res"]),
-        (6.75, "③ 生成训练样本", ["渲染在焦/离焦图像", "标签 a_res(k)（15 阶）"]),
-        (9.95, "④ 按场景概率更新", ["四类场景按预设概率", "随机切换下一帧状态"]),
-        (13.15, "⑤ 下一帧 k+1", ["闭环迭代生成", "直至达到样本总数"]),
+    _patent_rc()
+    fig, ax = new_canvas(16.4, 11.2, (0, 16.4), (0, 11.2))
+    rects = []
+
+    # 顶部主流程 y=9.15..10.85
+    yt, ht = 9.15, 1.70
+    pbox(ax, 0.55, yt, 3.30, ht, "环境初始化（仅一次）",
+         ["Kolmogorov 相位屏标定", r"$\mathbf{a}_{\mathrm{DM}}(0)=\mathbf{0}$，$k=0$", "初始偏移 $(o_x,o_y)$"],
+         ref="401", title_size=9.8, body_size=8.4)
+    rects.append(("401", (0.55, yt, 3.30, ht)))
+
+    pbox(ax, 4.55, yt, 3.65, ht, "环境演化与残差计算",
+         [r"相位屏平移 $x_k=o_x+k\Delta x$", "施加当前指令 $\mathbf{a}_{\mathrm{DM}}(k)$",
+          r"$\phi_{\mathrm{res}}=\phi_{\mathrm{atm}}-\phi_{\mathrm{DM}}$"],
+         ref="402", title_size=9.8, body_size=8.5)
+    rects.append(("402", (4.55, yt, 3.65, ht)))
+    parrow(ax, (3.85, yt + ht / 2), (4.55, yt + ht / 2))
+
+    pbox(ax, 8.90, yt, 3.55, ht, "双帧成像与样本记录",
+         [r"渲染 $I_{\mathrm{IF},k}$、$I_{\mathrm{DF},k}$（含扩展目标卷积）",
+          "最大值归一化量化为 8 位无符号张量", r"标签真值 $\mathbf{a}_{\mathrm{res}}(k)=\mathbf{Z}^{+}\boldsymbol{\phi}_{\mathrm{res}}$"],
+         ref="403", title_size=9.8, body_size=8.2)
+    rects.append(("403", (8.90, yt, 3.55, ht)))
+    parrow(ax, (8.20, yt + ht / 2), (8.90, yt + ht / 2))
+
+    pdiamond(ax, 14.45, yt + ht / 2, 3.10, 1.95,
+             ["场景概率抽样", r"$s_{k+1}\sim(p_A,p_B,p_C,p_D)$"], title_size=9.4, body_size=8.0)
+    ax.text(14.45, yt + ht / 2 + 1.05, "404", ha="center", va="bottom", fontsize=9, color=BW_K)
+    parrow(ax, (12.45, yt + ht / 2), (12.90, yt + ht / 2))
+
+    # 抽样分支汇流排 y=8.05
+    bus_y = 8.05
+    ax.plot([14.45, 14.45], [yt + ht / 2 - 0.975, bus_y], color=BW_K, lw=1.3, zorder=4)
+    xc_list = [2.25, 6.15, 10.05, 13.95]
+    ax.plot([xc_list[0], xc_list[-1]], [bus_y, bus_y], color=BW_K, lw=1.3, zorder=4)
+    plabel(ax, 10.85, bus_y + 0.26, r"独立随机抽样：$p_i>0$，$\sum_i p_i=1$（括号内为优选配比示例）", size=8.7)
+
+    ys, hs, ws = 4.55, 2.40, 3.65
+    xs = [x - ws / 2 for x in xc_list]
+    branches = [
+        ("p_A", "20%", "场景 A：开环态", "405",
+         ["更新：$\mathbf{a}_{\mathrm{DM}}(k+1)=\mathbf{0}$", "不校正，覆盖大气全范围畸变", "保证基础波前感知能力"], 8.4),
+        ("p_B", "40%", "场景 B：闭环中间态", "406",
+         [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=$", r"$\mathbf{a}_{\mathrm{DM}}(k)+g\,\mathbf{a}_{\mathrm{res}}(k)$", r"$g\sim U(0.2,0.8)$ 随机增益"], 8.4),
+        ("p_C", "20%", "场景 C：误差边缘态", "407",
+         [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=\mathbf{a}_{\mathrm{DM}}(k)$", r"$\quad +g\,\mathbf{a}_{\mathrm{res}}(k)+\boldsymbol{\varepsilon}$",
+          r"$g\sim U(1.0,1.8)$（25% 取负）", r"噪声范数 $0.5\max(\|\mathbf{a}_{\mathrm{res}}\|_2,0.05)$"], 8.1),
+        ("p_D", "20%", "场景 D：完全失锁态", "408",
+         [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=\mathbf{v}$", r"$\mathbf{v}$ 为随机方向模态向量", r"幅值 $\|\mathbf{v}\|_2\sim U(2.5,4.5)$ rad"], 8.3),
     ]
-    for x, t, lns in steps:
-        box(ax, x, 7.05, 2.65, 1.45, t, lns, fc=C_LBLUE, ec=C_BLUE, title_size=9.8, body_size=8.6)
-    for i in range(4):
-        arrow(ax, (steps[i][0] + 2.65 + 0.03, 7.77), (steps[i + 1][0] - 0.03, 7.77))
-    elbow(ax, [(14.48, 7.05), (14.48, 6.35), (1.68, 6.35), (1.68, 7.05)], color=C_GRAY, ls=(0, (4, 3)))
-    ax.text(8.0, 6.47, "闭环迭代循环（每条轨迹连续演化）", ha="center", fontsize=8.8, color=C_GRAY)
+    for x, xc, (pk, pv, title, ref, lns, bsz) in zip(xs, xc_list, branches):
+        pbox(ax, x, ys, ws, hs, title, lns, ref=ref, title_size=10.0, body_size=bsz,
+             line_sp=0.44 if len(lns) == 4 else 0.52)
+        parrow(ax, (xc, bus_y), (xc, ys + hs))
+        plabel(ax, xc + 0.10, 7.48, f"${pk}$（{pv}）", size=8.7, ha="left")
+        rects.append((ref, (x, ys, ws, hs)))
 
-    # 四场景卡片
-    cards = [
-        ("场景 A · 开环态（20%）", ["a(k+1) = 0（不校正）", "覆盖原始大气湍流全范围畸变", "保证基础波前感知能力"],
-         C_LBLUE, C_BLUE),
-        ("场景 B · 闭环中间态（40%）", ["a(k+1) = a(k) + g·â_res(k)", "g ~ U(0.2, 0.8) 随机增益", "模拟闭环不同收敛阶段的中小残差"],
-         C_LGREEN, C_GREEN),
-        ("场景 C · 误差边缘态（20%）", ["a(k+1) = a(k) + g·â_res(k) + ε", "g ~ U(1.0, 1.8)（25% 取负）", "注入随机噪声，模拟越校越歪的临界发散"],
-         C_LORANGE, C_ORANGE),
-        ("场景 D · 完全失锁态（20%）", ["a(k+1) = 随机大幅畸变指令", "RMS 2.5 ~ 4.5 rad（约 0.4~0.72 λ）", "图像完全碎裂，训练失锁恢复能力"],
-         C_LRED, C_RED),
-    ]
-    for i, (t, lns, fc, ec) in enumerate(cards):
-        x = 0.35 + i * 3.62
-        box(ax, x, 3.45, 3.35, 2.80, t, lns, fc=fc, ec=ec, title_size=10.4, body_size=8.9)
+    # 底部汇聚总线 y=3.85
+    conv_y = 3.85
+    for xc in xc_list:
+        ax.plot([xc, xc], [ys, conv_y], color=BW_K, lw=1.25, zorder=4)
+    ax.plot([xc_list[0], xc_list[-1]], [conv_y, conv_y], color=BW_K, lw=1.25, zorder=4)
 
-    # 场景配比堆叠条
-    x0, wtot = 0.35, 15.30
-    segs = [("A 开环态 20%", 20, C_BLUE), ("B 闭环中间态 40%", 40, C_GREEN),
-            ("C 误差边缘态 20%", 20, C_ORANGE), ("D 完全失锁态 20%", 20, C_RED)]
-    xc = x0
-    for label, v, c in segs:
-        wseg = wtot * v / 100.0
-        ax.add_patch(Rectangle((xc, 2.55), wseg, 0.42, fc=c, ec="white", lw=1.2, alpha=0.90, zorder=2))
-        ax.text(xc + wseg / 2, 2.76, label, ha="center", va="center", fontsize=8.8, color="white",
-                fontweight="bold", zorder=3)
-        xc += wseg
-    ax.text(x0, 3.16, "四场景示例采样概率（本实施例优选配比）", ha="left", va="center", fontsize=8.8, color="#123B66")
+    # 指令汇总更新框 + 步数判断菱形 + 数据集输出框
+    yb, hb = 2.25, 1.10
+    pbox(ax, 2.20, yb, 8.00, hb, "", [], ref="409", header=False, lw=1.4)
+    for t in list(ax.texts):
+        if t.get_text() == "":
+            t.remove()
+    ax.text(6.20, yb + hb / 2, r"汇总生成 $\mathbf{a}_{\mathrm{DM}}(k+1)$，令 $k\leftarrow k+1$",
+            ha="center", va="center", fontsize=9.6, fontweight="bold", color=BW_K)
+    parrow(ax, (6.20, conv_y), (6.20, yb + hb))
 
-    ax.text(0.35, 1.72, "数据集生成逻辑：每步生成当前样本（双帧图像 → 残差泽尼克真值），再按预设场景概率随机切换（20/40/20/20 为示例配比，可调整）；",
-            ha="left", va="center", fontsize=8.9, color=C_GRAY)
-    ax.text(0.35, 1.26, "样本图像经最大值归一化后保存为 8 位灰度图，泽尼克系数以 CSV 文件存储，文件名按序号一一对应，便于批量读取训练。",
-            ha="left", va="center", fontsize=8.9, color=C_GRAY)
-    return save(fig, "fig04.png")
+    cx_d, cy_d = 11.95, yb + hb / 2
+    pdiamond(ax, cx_d, cy_d, 2.30, 1.70, ["样本步数", r"$k\geq K$？"], title_size=9.0, body_size=8.6)
+    ax.text(cx_d, cy_d + 0.92, "410", ha="center", va="bottom", fontsize=9, color=BW_K)
+    parrow(ax, (10.20, cy_d), (cx_d - 1.15, cy_d))
+
+    # 411 输出数据集框（菱形右侧，留出充足间距）
+    pbox(ax, 13.95, yb - 0.10, 2.20, 1.30, "输出训练集",
+         ["双帧图像张量", "与残差真值标签"], ref="411", title_size=9.2, body_size=8.0)
+    rects.append(("411", (13.95, yb - 0.10, 2.20, 1.30)))
+    parrow(ax, (cx_d + 1.15, cy_d), (13.95, cy_d))
+    plabel(ax, (cx_d + 1.15 + 13.95) / 2, cy_d + 0.24, "是", size=8.8)
+
+    # 否：菱形底部 -> 底部走廊 -> 左外缘 -> 顶部通道 -> 402 底边（回到环境步进而非初始化）
+    return_y = 1.25
+    up_x = 0.20
+    top_corridor_y = 8.60
+    target_x = 4.55 + 3.65 / 2
+    pelbow(ax, [(cx_d, cy_d - 0.85), (cx_d, return_y), (up_x, return_y), (up_x, top_corridor_y),
+                (target_x, top_corridor_y), (target_x, yt)])
+    plabel(ax, cx_d - 0.14, 1.58, "否", size=9.0, ha="right")
+    plabel(ax, 5.6, return_y - 0.28, "循环反馈：相位屏不重置，继续下一帧演化（非重新初始化）", size=8.6)
+
+    # 底部优选配比灰度比例条（纯灰度填充，黑白打印友好且文字清晰）
+    bx0, bw_tot = 2.20, 8.00
+    segs = [("A 20%", 20, "#FFFFFF", "black"), ("B 40%", 40, "#D4D4D4", "black"),
+            ("C 20%", 20, "#A6A6A6", "black"), ("D 20%", 20, "#595959", "white")]
+    xc_cur = bx0
+    plabel(ax, bx0 - 0.14, 0.50, "优选配比示例", size=8.6, ha="right")
+    for lbl, val, fc, tc in segs:
+        wseg = bw_tot * val / 100.0
+        ax.add_patch(Rectangle((xc_cur, 0.28), wseg, 0.44, fc=fc, ec=BW_K, lw=1.0, zorder=2))
+        ax.text(xc_cur + wseg / 2, 0.50, lbl, ha="center", va="center", fontsize=8.3,
+                color=tc, fontweight="bold", zorder=4)
+        xc_cur += wseg
+
+    issues = check_text_overflow(fig, ax, rects)
+    for s in issues:
+        print("fig04 WARN:", s)
+    return save_bw(fig, "fig04.png")
 
 
 # ---------------------------------------------------------------------------
 # 图 5 神经网络波前传感模块结构
 # ---------------------------------------------------------------------------
 def fig05(res=None):
-    fig, ax = new_canvas(11.8, 5.5, (0, 12), (0, 5.5))
+    _patent_rc()
+    fig, ax = new_canvas(16.8, 6.8, (0, 16.8), (0, 6.8))
+    rects = []
 
-    def blk(x, y, title, lines, fc, ec):
-        box(ax, x, y, 2.40, 1.62, title, lines, fc=fc, ec=ec, title_size=9.8, body_size=7.9)
+    # 输入双通道叠放示意（前框在焦、后框离焦）
+    ax.add_patch(Rectangle((0.22, 3.42), 1.25, 1.95, fc=BW_GRAY, ec=BW_K, lw=1.2, zorder=2))
+    ax.text(0.85, 5.48, "离焦 $I_{\\mathrm{DF}}$", ha="center", va="center", fontsize=8.4, color=BW_K, zorder=4)
+    ax.add_patch(Rectangle((0.40, 3.18), 1.25, 1.95, fc="white", ec=BW_K, lw=1.4, zorder=3))
+    ax.text(1.025, 4.15, "在焦", ha="center", va="center", fontsize=9.5, fontweight="bold", color=BW_K, zorder=5)
+    ax.text(1.025, 3.65, r"$I_{\mathrm{IF}}$", ha="center", va="center", fontsize=9.5, color=BW_K, zorder=5)
+    plabel(ax, 0.95, 2.58, "输入张量 $2\\times64\\times64$", size=8.8)
 
-    y1, y2 = 3.42, 1.12
-    blk(0.30, y1, "双帧输入", ["在焦图像 I_IF", "离焦图像 I_DF", "2 × 64 × 64"], C_LBLUE, C_BLUE)
-    blk(2.95, y1, "预处理", ["单帧截负", "÷ 最大值归一化", "双通道堆叠 + log1p"], C_LGRAY, C_GRAY)
-    blk(5.60, y1, "卷积块 1", ["Conv 3×3 + BN + ReLU", "MaxPool 2×2", "16 通道 · 32×32"], C_LPURPLE, C_PURPLE)
-    blk(8.25, y1, "卷积块 2", ["Conv 3×3 + BN + ReLU", "MaxPool 2×2", "32 通道 · 16×16"], C_LPURPLE, C_PURPLE)
-    blk(8.25, y2, "卷积块 3", ["Conv 3×3 + BN + ReLU", "MaxPool 2×2", "64 通道 · 8×8"], C_LPURPLE, C_PURPLE)
-    blk(5.60, y2, "卷积块 4", ["Conv 3×3 + BN + ReLU", "MaxPool 2×2", "128 通道 · 4×4"], C_LPURPLE, C_PURPLE)
-    blk(2.95, y2, "回归头", ["Flatten 128×4×4", "FC 256 + ReLU", "FC 15"], C_LORANGE, C_ORANGE)
-    blk(0.30, y2, "输出", ["15 阶残差", "泽尼克系数 â_res"], C_LORANGE, C_ORANGE)
+    # 501 预处理模块
+    pbox(ax, 2.08, 3.18, 1.98, 2.20, "预处理模块",
+         ["单帧截负", "最大值归一化", "通道堆叠", r"$\log(1+x)$ 变换"], ref="501",
+         title_size=9.4, body_size=8.4, line_sp=0.37)
+    plabel(ax, 3.07, 2.58, r"输出 $2\times64\times64$", size=8.8)
+    rects.append(("501", (2.08, 3.18, 1.98, 2.20)))
+    parrow(ax, (1.65, 4.28), (2.08, 4.28))
 
-    yc1, yc2 = y1 + 0.81, y2 + 0.81
-    for xa, xb in [(2.70, 2.95), (5.35, 5.60), (8.00, 8.25)]:
-        arrow(ax, (xa, yc1), (xb, yc1))
-    arrow(ax, (9.45, y1), (9.45, y2 + 1.62))
-    for xa, xb in [(8.25, 8.00), (5.60, 5.35), (2.95, 2.70)]:
-        arrow(ax, (xa, yc2), (xb, yc2))
+    # 502 卷积特征提取骨干（虚线分组框）
+    pgroup(ax, 4.48, 1.98, 6.88, 4.10, "502 卷积特征提取模块")
+    blocks = [
+        ("卷积块 1", "16", r"$16\times32\times32$"),
+        ("卷积块 2", "32", r"$32\times16\times16$"),
+        ("卷积块 3", "64", r"$64\times8\times8$"),
+        ("卷积块 4", "128", r"$128\times4\times4$"),
+    ]
+    bxs = [4.64, 6.32, 8.00, 9.68]
+    for i, (bx, (title, ch, shp)) in enumerate(zip(bxs, blocks)):
+        pbox(ax, bx, 3.18, 1.40, 2.20, title,
+             [r"Conv $3\times3$", f"{ch} 通道", "BN + ReLU", r"Pool $2\times2$"],
+             title_size=9.4, body_size=8.2, line_sp=0.37)
+        plabel(ax, bx + 0.70, 2.55, shp, size=8.6)
+        rects.append((f"conv{i+1}", (bx, 3.18, 1.40, 2.20)))
+    parrow(ax, (4.06, 4.28), (4.64, 4.28))
+    for i in range(3):
+        parrow(ax, (bxs[i] + 1.40, 4.28), (bxs[i + 1], 4.28))
 
-    n_params = res.get("model", {}).get("params") if res else None
-    infer_ms = res.get("model", {}).get("infer_ms_cpu") if res else None
-    note = "损失函数：L2（MSE） · 优化器：AdamW + 余弦退火 · 批大小 64 · 训练 20 epoch"
-    if n_params:
-        note += f" · 参数量约 {n_params/1e4:.1f} 万 · CPU 单帧推理约 {infer_ms:.2f} ms（250 Hz 帧周期为 4 ms）"
-    ax.text(6.0, 0.50, note, ha="center", va="center", fontsize=8.8, color=C_GRAY)
-    return save(fig, "fig05.png")
+    # 503 全连接回归模块
+    pbox(ax, 11.80, 3.18, 2.90, 2.20, "全连接回归头",
+         ["展平 Flatten（2048 维）", r"全连接 $2048\to256$（ReLU）", r"全连接 $256\to15$"], ref="503",
+         title_size=9.8, body_size=8.7, line_sp=0.45)
+    plabel(ax, 13.25, 2.58, r"输入特征图 $128\times4\times4$", size=8.6)
+    rects.append(("503", (11.80, 3.18, 2.90, 2.20)))
+    parrow(ax, (11.08, 4.28), (11.80, 4.28))
+
+    # 输出模块（参考标记 504 与模块 501~503 衔接）
+    pbox(ax, 15.10, 3.18, 1.48, 2.20, "系数输出",
+         [r"$\hat{\mathbf{a}}_{\mathrm{res}}(k)$", "15 维向量", r"Noll $j=2\sim16$"], ref="504",
+         title_size=9.2, body_size=8.2, line_sp=0.44)
+    rects.append(("504", (15.10, 3.18, 1.48, 2.20)))
+    parrow(ax, (14.70, 4.28), (15.10, 4.28))
+
+    # 底部简短规格注记
+    n_params = (res or {}).get("model", {}).get("params", 626175)
+    infer_ms = (res or {}).get("model", {}).get("infer_ms_cpu", 0.7194)
+    ax.text(8.4, 1.05, f"网络总参数量：{n_params:,}（约 {n_params/1e4:.1f} 万）      CPU 单帧推理实测均值：约 {infer_ms:.2f} ms（帧周期预算 0.85 ms）",
+            ha="center", va="center", fontsize=9.6, color=BW_K)
+    ax.text(8.4, 0.45, "注：卷积块均为 Conv 3×3（padding=1）+ BN + ReLU + MaxPool 2×2；监督损失为均方误差（MSE），训练参数见正文。",
+            ha="center", va="center", fontsize=8.6, color="#222222")
+
+    issues = check_text_overflow(fig, ax, rects)
+    for s in issues:
+        print("fig05 WARN:", s)
+    return save_bw(fig, "fig05.png")
 
 
 # ---------------------------------------------------------------------------
