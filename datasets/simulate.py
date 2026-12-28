@@ -2,7 +2,7 @@
 """湍流波前 / PSF / 哈特曼斜率标签仿真。
 
 用途：在没有实测数据时生成训练数据，或做算法验证。
-输出与实测数据格式完全一致，因此 train.py 的 --data sim 与 --data real 走同一套代码。
+输出与实测数据格式完全一致，因此 train_pretrain.py 的 --data sim 与 --data real 走同一套代码。
 
     make_simulated_dataset(n) → images [N,2,256,256], slopes [N,296], meta
 

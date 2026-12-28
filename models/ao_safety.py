@@ -19,7 +19,18 @@ from dataclasses import dataclass, asdict
 import numpy as np
 import torch
 
-from analysis_common import infer_batches
+def _infer_batches(model, inputs, device, batch_size=8):
+    """内部批量前向工具（避免底层 models 包反向依赖顶层脚本）。"""
+    arr = np.asarray(inputs, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[:, None]
+    model.eval()
+    outs = []
+    with torch.no_grad():
+        for s in range(0, len(arr), max(int(batch_size), 1)):
+            x = torch.from_numpy(arr[s:s + max(int(batch_size), 1)]).float().to(device)
+            outs.append(model(x).detach().cpu().numpy())
+    return np.concatenate(outs, axis=0)
 
 
 class RelativeL2SP:
@@ -170,7 +181,7 @@ def run_closed_loop_rollout(model, sim, n_episodes=48, steps=16, gains=(0.4, 0.7
                 break
 
             images = sim.render_images(r, rng)
-            pred = infer_batches(model, images, device, batch_size=batch_size)   # [B, 2N]
+            pred = _infer_batches(model, images, device, batch_size=batch_size)   # [B, 2N]
             u_hat_c = (pred @ sim.R_recon.T).astype(np.float64)               # [B, N_ctrl]
 
             # 方向一致性：预测可控模态向量与真实残余可控投影的余弦

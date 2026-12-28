@@ -17,14 +17,13 @@
   - 只想看某几个模型（`--models pretrain,transfer_ft`）或复用已存 rollout（`--skip_rollout`）。
 
 用法：
-    python analyze_transfer.py --report /workspace/transfer-verification/transfer_report.json
-    python analyze_transfer.py --report ... --out_root /tmp/reeval \
+    python analyze.py transfer --report /workspace/transfer-verification/transfer_report.json
+    python analyze.py transfer --report ... --out_root /tmp/reeval \
         --data_dir /path/to/real_dir --rollout_gains 0.3,0.6,1.0 \
         --rollout_episodes 48 --rollout_steps 16 --n_stress 960
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 from types import SimpleNamespace
@@ -33,10 +32,10 @@ import numpy as np
 import pandas as pd
 import torch
 
-from analysis_common import load_checkpoint
+from common import load_checkpoint
 from datasets.ao_loop import AOClosedLoopConfig, AOLoopSimulator
 from models.hartmann import HartmannFFNet
-from train_transfer import _load_real_datasets, evaluate_and_report
+from training.transfer_eval import load_real_datasets, evaluate_and_report
 
 
 # 训练脚本 parse_args 的默认值；报告里没有保存到的字段用它兜底
@@ -50,8 +49,7 @@ DEFAULT_ARGS = dict(
 )
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="PSF→斜率迁移模型：重新评估与出图（不重训）")
+def add_transfer_analysis_args(p):
     p.add_argument("--report", type=str, required=True,
                    help="train_transfer.py 产出的 transfer_report.json")
     p.add_argument("--out_root", type=str, default=None, help="输出目录（默认与报告同目录）")
@@ -71,7 +69,7 @@ def parse_args():
                    help="覆盖随机种子（默认沿用训练时 seed 以保证测试池一致）")
     p.add_argument("--skip_rollout", action="store_true",
                    help="不重跑在环 rollout，直接复用报告里已保存的结果（快速重出图）")
-    return p.parse_args()
+    return p
 
 
 def _resolve_ckpt(path, search_dirs):
@@ -104,8 +102,7 @@ def _read_history_csv(path):
     return pd.read_csv(path).to_dict("records")
 
 
-def main():
-    cli = parse_args()
+def run_transfer_analysis(cli):
     report_path = os.path.abspath(cli.report)
     report_dir = os.path.dirname(report_path)
     with open(report_path, encoding="utf-8") as f:
@@ -176,7 +173,7 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    _, _, test_ds = _load_real_datasets(args, basis)
+    _, _, test_ds = load_real_datasets(args, basis)
     print(f">>> 真实留出测试集 {len(test_ds)} 帧；压力测试集 {args.n_stress} 帧；"
           f"在环 rollout {args.rollout_episodes} episodes × {args.rollout_steps} 步，增益 {args.rollout_gains}")
 

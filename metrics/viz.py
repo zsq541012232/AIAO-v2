@@ -14,7 +14,7 @@
 4. **Hartmann PSF→斜率任务专属图件**（`plot_hartmann_psf_showcase` / `hartmann_statistical_figures`）：
    PSF 对与斜率矢量展示大图、斜率误差分布与 Zernike 模态重建精度图。
 
-`test.py` 与 `analyze_shack.py` / `analyze_hartmann.py` 均直接复用上述公共实现，不各自维护重复代码。
+`test.py` 与 `analyze.py shack/hartmann` 均直接复用上述公共实现，不各自维护重复代码。
 """
 from __future__ import annotations
 
@@ -1197,7 +1197,7 @@ def plot_shack_residual_maps(samples, out_path, title=None, zh=None, dpi=150):
 
 def shack_statistical_figures(P, T, I, geom, out_dir, per=None, m_in=None, aux=None,
                               rep_indices=None, zh=None, dpi=170, prefix="shack"):
-    """生成 Shack 去噪补全任务的整套统计分析图（供 `test.py` 与 `analyze_shack.py` 共用）。
+    """生成 Shack 去噪补全任务的整套统计分析图（供 `test.py` 与 `analyze.py shack` 共用）。
 
     只在本任务内部比较「原始输入基线 vs 复原输出」相对「本任务目标参考图」的指标与 COG 斜率，
     不涉及 PSF→斜率模型。返回 `{"files": [...], "rep_indices": [...], ...}`。
@@ -1448,7 +1448,7 @@ def plot_hartmann_psf_showcase(samples, coords, out_path, title=None, zh=None, d
 def hartmann_statistical_figures(P, T, I, coords, basis, out_dir, true_coefs=None,
                                  rep_indices=None, zh=None, dpi=170, prefix="hartmann",
                                  num_show=3):
-    """生成 PSF→子孔径斜率任务的整套统计分析图（供 `test.py` 与 `analyze_hartmann.py` 共用）。
+    """生成 PSF→子孔径斜率任务的整套统计分析图（供 `test.py` 与 `analyze.py hartmann` 共用）。
 
     只在本任务内部比较网络预测的斜率与**本任务标签斜率 / 真值 Zernike 系数**，
     不读取也不对比 Shack 去噪补全模型。返回文件清单与关键指标汇总 dict。
@@ -1618,7 +1618,7 @@ def plot_shack_test_suite(P, T, I, per, geom, summ, results_dir, samples_dir, nu
     fig.savefig(os.path.join(results_dir, "shack_scatter.png"), dpi=180)
     plt.close(fig)
 
-    # 1b) 完整统计分析图（与 analyze_shack.py 完全相同的公共实现）
+    # 1b) 完整统计分析图（与 analyze.py shack 完全相同的公共实现）
     shack_statistical_figures(P, T, I, geom, out_dir=results_dir, per=per, aux=aux, zh=zh)
 
     # 2) 逐子孔径 RMSE

@@ -20,52 +20,35 @@
 
 ## 目录结构
 
+重构后按 **预训练 / 迁移微调 / 标准测试 / 实验分析** 四条职责拆分，根目录只保留 4 个薄 CLI 入口，
+核心逻辑分别收拢在 `training/` 与 `analysis/` 包中，公共工具统一放在 `common/`：
+
 ```
-AIAO/
-├── models/                     模型定义
-│   ├── __init__.py             build_model 工厂 + 统一导出
-│   ├── blocks.py               CBAM / ConvBNAct / ResBlock / DoubleConv / Down / Up
-│   ├── zernike.py              ZernikeNet(ResNet34+CBAM) / ZernikeUNet
-│   ├── hartmann.py             HartmannFFNet（PSF → 148×2 斜率）
-│   ├── hartmann_geometry.py    148 点井字网格裁圆几何 + 像素晶格布局
-│   ├── shack.py                ShackRestoreNet（整幅图 → 整幅图，含固定格掩膜）
-│   ├── ao_safety.py            L2-SP 抗遗忘正则、主机侧指令限幅保护器、模型在环闭环 rollout 基准
-│   └── losses.py               SlopeLoss / WeightedSlopeLoss / ShackRestoreLoss
-├── datasets/                   数据
-│   ├── __init__.py             build_dataloaders 工厂（sim / cache / real 切分与复现）
-│   ├── zernike.py              ZernikeDataset
-│   ├── hartmann.py             HartmannDataset / ZernikeLabeledSlopeDataset（支持 ZerCof→斜率）
-│   ├── simulate.py             湍流相位屏 → PSF → 斜率标签仿真
-│   ├── ao_loop.py              AO 闭环仿真器（DM 相位/串扰/行程饱和/windup + 6 类闭环状态 + 相机域随机化）
-│   ├── shack_sim.py            强闪烁哈特曼整幅图仿真（BPM + 散粒/读出噪声 + 缺失标签）
-│   └── shack.py                shack 数据集：在线仿真 / memmap 缓存 / 真实帧 / 成对微调 / 噪声标定
-├── metrics/                    评估与统一可视化
-│   ├── wavefront.py            ZernikeSlopeBasis（coefs_from_slopes / slopes_from_coefs / modal_reconstructor）与波前误差尺
-│   ├── shack.py                ShackGeometry / PSNR / SSIM / COG 质心 RMSE / 波前残差 / 无标签统计
-│   ├── transfer_viz.py         仿真预训练→真实迁移实验专属图件（遗忘热力图/在环闭环曲线/危险状态矢量对比）
-│   └── viz.py                  统一绘图模块：公共原语 + 公共斜率/Zernike 图件 + Shack 专属图件 + PSF→斜率专属图件（分层解耦）
-├── deploy/                     TensorRT 部署（C++ / DLL，TensorRT 8.6.1）
-│   ├── model_api.h             纯 C 接口（斜率 + Shack 图像 U8/U16）
-│   ├── tensorrt_infer.h/.cpp   TensorRT 推理封装（自动识别 kSlopes / kShackImage，线程安全）
-│   ├── model_dll.cpp           DLL / SO 导出实现
-│   ├── api_tst.cpp             斜率验证（8-bit BMP → 推理 → 打印斜率）
-│   ├── shack_tst.cpp           Shack 图像验证（BMP/PGM/RAW 8/16-bit → 恢复图与耗时统计）
-│   ├── build_engine.py         pth → ONNX → engine（sm_75 / FP16 / 数值校验 / sidecar）
-│   ├── CMakeLists.txt          构建脚本（Quadro RTX 4000 Turing）
-│   └── README.md               部署说明
-├── analysis_common.py          分析脚本公共工程辅助（读权重/批量推理/参数解析/代表样本挑选/JSON）
-├── train.py                    统一训练入口（--task）
-├── train_transfer.py           PSF→斜率真实设备迁移入口（--stage pretrain/finetune/all，抗遗忘回放+L2-SP）
-├── analyze_transfer.py         对已训练迁移权重重新评估与重出图（读取 transfer_report.json，无需重训）
-├── test.py                     统一批量测试入口（--task；绘图委托给 metrics/viz.py）
-├── analyze_shack.py            Shack 图像去噪补全任务专属实验分析与展示图脚本（独立使用）
-└── analyze_hartmann.py         PSF→子孔径斜率反演任务专属实验分析与展示图脚本（独立使用）
+AIAO-v2/
+├── train_pretrain.py            预训练入口（--task hartmann / zernike / shack / ao）
+├── train_transfer.py            迁移微调入口（--task hartmann 走 AO 抗遗忘迁移；shack/zernike/--plain 走通用微调）
+├── test.py                      标准测试集评估 + 批量延迟基准入口（薄封装）
+├── analyze.py                   实验分析统一入口（子命令 hartmann / shack / transfer，替代原 3 个 analyze_*.py）
+├── common/                      通用工程工具（不依赖训练/分析上层模块）
+│   ├── runtime.py               参数解析（--sim_set / key=value / img_scale）、batch 解包、批量推理、严格 JSON
+│   └── checkpoint.py            checkpoint 读写与统一的「按 model_config 精确重建模型」（合并原先 3 份重复实现）
+├── training/                    训练核心包
+│   ├── engine.py                有监督评估循环、CheckpointTracker（history CSV / best 选优 / 恢复最优）、训练曲线
+│   ├── pretrain.py              常规监督预训练 + AO 闭环仿真预训练（run_ao_pretrain）
+│   ├── transfer.py              AO 抗遗忘迁移微调（回放+L2-SP+基线对照）与通用有监督微调（支持 L2-SP）
+│   └── transfer_eval.py         迁移共享评估与报告（load_real_datasets / evaluate_slope_model / evaluate_and_report）
+├── analysis/                    测试与分析核心包（不再反向 import 训练脚本）
+│   ├── test_eval.py             标准测试集切分复现、延迟统计、报告/CSV/JSON/npz 与测试图件
+│   ├── hartmann.py              PSF→斜率任务独立分析与展示图（analyze.py hartmann）
+│   ├── shack.py                 Shack 图像去噪补全独立分析与展示图（analyze.py shack）
+│   └── transfer.py              AO 迁移模型重评与重出图（analyze.py transfer）
+├── models/                      模型定义（build_model 工厂、losses、ao_safety 安全保护，不依赖外层脚本）
+├── datasets/                    数据（sim/cache/real 切分、AO 闭环仿真器、BPM 强闪烁仿真、ZerCof 标签换算）
+├── metrics/                     评估指标与唯一绘图实现（viz.py、transfer_viz.py、shack.py、wavefront.py）
+└── deploy/                      TensorRT 部署（C++ / DLL，TensorRT 8.6.1）
 ```
 
-**已删除的模型**：`ZernikeViT`、`ZernikeEffNet`、`ZernikeSiamese*`、`ZernikeMamba*`、
-`ZernikeDualCrossNet`（仓库中无实现或不再维护）。
-模型与数据统一从 `models` / `datasets` 包导入，
-旧的顶层转发层 `model.py` / `data_utils.py` 已移除。
+模型与数据统一从 `models` / `datasets` 包导入。训练/测试/迁移的所有命令见下文。
 
 ---
 
@@ -86,21 +69,34 @@ pip install onnx                       # ONNX 导出
 
 ## 快速开始
 
+> **入口重构说明（新旧命令对照）**：原 `train.py`、`train_transfer.py --stage pretrain/finetune/all` 与
+> 3 个 `analyze_*.py` 已拆分收拢，旧文件不再保留。对应关系如下：
+
+| 旧用法（已移除） | 新用法 |
+|---|---|
+| `python train.py --task hartmann/zernike/shack ...` | `python train_pretrain.py --task hartmann/zernike/shack ...` |
+| `python train_transfer.py --stage pretrain ... --pre_epochs 20 --pre_n_train 2400` | `python train_pretrain.py --task ao ... --epochs 20 --n_train 2400` |
+| `python train_transfer.py --stage finetune ... --ft_epochs 12 --ft_lr 3e-4` | `python train_transfer.py --task hartmann --pretrain_weights <预训练.pth> ... --epochs 12 --lr 3e-4` |
+| `python train.py --task shack --init_weights w.pth`（实测微调） | `python train_transfer.py --task shack --pretrain_weights w.pth ...` |
+| `python analyze_hartmann.py --weights w.pth` | `python analyze.py hartmann --weights w.pth` |
+| `python analyze_shack.py --shack_weights w.pth` | `python analyze.py shack --weights w.pth` |
+| `python analyze_transfer.py --report ...` | `python analyze.py transfer --report ...` |
+
 ```bash
 # 哈特曼 · 仿真数据
-python train.py --task hartmann --data sim --n_train 1000 --epochs 20
+python train_pretrain.py --task hartmann --data sim --n_train 1000 --epochs 20
 
 # 哈特曼 · 实测数据
-python train.py --task hartmann --data real --data_dir ../dataset/hartmann --epochs 50
+python train_pretrain.py --task hartmann --data real --data_dir ../dataset/hartmann --epochs 50
 
 # Zernike（原有任务）
-python train.py --task zernike --data_dir ../dataset/def-onf-if/imgData-rr-z48
+python train_pretrain.py --task zernike --data_dir ../dataset/def-onf-if/imgData-rr-z48
 
 # 测试
 python test.py --task hartmann --data sim --weights weights/hartmann_best.pth
 
 # Shack-Hartmann 子孔径阵列去噪补全：在线仿真训练 / 测试
-python train.py --task shack --data sim --n_train 4000 --n_val 400 --n_test 400 --epochs 50
+python train_pretrain.py --task shack --data sim --n_train 4000 --n_val 400 --n_test 400 --epochs 50
 python test.py --task shack --data sim --weights weights/shack_best.pth
 
 # 无标签真实帧推理（8/16-bit PNG/TIFF/BMP 自动按位深缩放，不做整幅归中）
@@ -117,8 +113,8 @@ python deploy/build_engine.py --weights weights/shack_best.pth \
 cd deploy && cmake -B build -DTENSORRT_ROOT=<TensorRT 目录> -DCUDA_ROOT=<CUDA 目录> && cmake --build build --config Release
 ```
 
-冒烟测试（几分钟内跑完全流程）：`python train.py --task hartmann --data sim --quick` 或
-`python train.py --task shack --data sim --quick --num_workers 0`。
+冒烟测试（几分钟内跑完全流程）：`python train_pretrain.py --task hartmann --data sim --quick` 或
+`python train_pretrain.py --task shack --data sim --quick --num_workers 0`。
 
 完整的 `shack` 数据准备、缓存生成、成对实测微调、标定与部署流程见文末
 [「哈特曼整幅图恢复（`--task shack`）」](#哈特曼整幅图恢复--task-shack)。
@@ -226,7 +222,7 @@ PSF 对 [B,2,256,256]
 完整说明见 [`deploy/README.md`](deploy/README.md)。链路：
 
 ```
-train.py               → weights/hartmann_best.pth
+train_pretrain.py      → weights/hartmann_best.pth
 deploy/build_engine.py → weights/hartmann.onnx → weights/hartmann.engine   （sm_75 + FP16）
 deploy/*.cpp           → model_infer.dll / libmodel_infer.so
 ```
@@ -285,8 +281,9 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用，详见 [`dep
 | `datasets/hartmann.py`（扩展） | 新增 `ZernikeLabeledSlopeDataset`：同时支持 `HSSlop*.txt` 斜率标签与 `ZerCof*.txt` 泽尼克系数标签；支持 35 个非 piston 或 36 个含 piston 文件（`--z_piston auto/with/without`），单位 `wave` 或 `rad`（`--z_unit`）以及额外乘数 `--z_scale`，默认剔除 tip/tilt（与 `center_psf` 归中消除倾斜可观测性一致）后通过 `basis.slopes_from_coefs` 精确换算成 296 维斜率。同时修复原 `_read_gray_float` 先 `convert("L")` 导致 16-bit 图像亮部被截断到 255 的问题（现复用保留原始位深的 `read_gray_scaled`）。 |
 | `metrics/wavefront.py`（扩展） | `ZernikeSlopeBasis` 新增 `slopes_from_coefs`（系数→斜率正向矩阵乘法，加速标签换算）与 `modal_reconstructor`（只对 DM 可控模态求最小二乘重构矩阵，避免把不可控高阶模态噪声反馈进 DM）；`G` 的构造优化为全模态一次梯度求值（数值结果不变，提速数十倍）。 |
 | `models/ao_safety.py` | `RelativeL2SP`（无量纲相对参数漂移正则 `sum||θ-θ0||²/sum||θ0||²`）；`ClosedLoopSafetyGuard`（主机侧指令限幅保护器：单模态增量上限、总增量范数上限、非有限输出拒绝并保持原指令，纯 numpy，不进 ONNX）；`run_closed_loop_rollout`（把网络真正放入闭环回路，逐迭代渲染 PSF → 网络预测斜率 → 可控模态重构 → DM 指令更新，统计残余波前收敛率、发散率、DM 行程饱和率与步均方向 cos）。 |
-| `train_transfer.py` | 统一入口 `--stage pretrain / finetune / all`。内置公平对照组 `real_only_ft`（与迁移组**同一个预训练权重**出发，但 `sim_replay_ratio=0, l2sp=0`），直接对比纯真实微调的遗忘程度与迁移组的保持效果。输出权重、CSV 历史、`transfer_report.json`、`transfer_report.md` 与 4 张实验图。核心评估逻辑抽成公共函数 `evaluate_and_report(...)` 供训练与重评估脚本复用。 |
-| `analyze_transfer.py` | 对已训练好的权重**重新评估、重新出图（无需重训）**：读取 `transfer_report.json` 里的权重路径、真实数据口径与 AO 配置，用与训练完全相同的固定种子重建真实留出测试集、闭环压力测试集与在环 rollout，重新生成 4 张图 + 报告。支持 `--out_root / --data_dir / --rollout_gains / --n_stress / --models / --skip_rollout` 等覆盖项。 |
+| `train_pretrain.py --task ao`（`training/pretrain.py: run_ao_pretrain`） | AO 闭环仿真预训练入口，输出 `weights/hartmann_transfer_pretrain_best.pth`（含 `meta.ao_config`），供后续真实迁移微调直接加载。 |
+| `train_transfer.py --task hartmann`（`training/transfer.py`） | AO 抗遗忘迁移微调入口：加载 `--pretrain_weights`（微调起点），自动沿用预训练 ckpt 中的 `ao_config` 构建回放仿真（可用 `--ao_set` 显式覆盖）。内置公平对照组 `real_only_ft`（同一预训练起点，`sim_replay_ratio=0, l2sp=0`），输出微调权重、CSV 历史、`transfer_report.json/md` 与 4 张实验图。核心评估逻辑位于 `training/transfer_eval.py: evaluate_and_report`，供训练与重评估共用。 |
+| `analyze.py transfer`（`analysis/transfer.py`） | 对已训练好的权重**重新评估、重新出图（无需重训）**：读取 `transfer_report.json` 里的权重路径、真实数据口径与 AO 配置，用与训练完全相同的固定种子重建真实留出测试集、闭环压力测试集与在环 rollout，重新生成 4 张图 + 报告。支持 `--out_root / --data_dir / --rollout_gains / --n_stress / --models / --skip_rollout` 等覆盖项。 |
 | `metrics/transfer_viz.py` | 4 张迁移专属图：`transfer_overview.png`（分状态斜率精度、相对预训练误差倍数热力图、真实集波前抑制、分状态方向余弦）、`transfer_closed_loop.png`（在环残余收敛曲线含 P10–P90 带 + 收敛/发散/DM 饱和率）、`transfer_training_curves.png`（预训练收敛 + 微调真实精度 vs 闭环状态保持曲线）、`transfer_hard_showcase.png`（危险状态下 PSF 与蓝真值/红预测矢量叠加）。 |
 
 ### 3. 真实采集数据的标签与单位约定（上真实设备前务必核对）
@@ -314,31 +311,36 @@ real_capture/
 ### 4. 使用方法与命令
 
 ```bash
-# 方式 A：分两步（推荐，便于单独管理预训练权重与多次微调试验）
-# Step 1：闭环仿真预训练（可选 --init_weights 从已有的静态 PSF 权重暖启动；不加则从零训练）
-python train_transfer.py --stage pretrain \
-    --pre_n_train 2400 --pre_n_val 360 --pre_epochs 20 \
+# 方式 A：分两步（推荐：先闭环仿真预训练，再用预训练权重做真实迁移微调）
+# Step 1：闭环仿真预训练（可选 --init_weights 从已有的静态 PSF 权重暖启动；不加则随机初始化）
+python train_pretrain.py --task ao \
+    --n_train 2400 --n_val 360 --epochs 20 \
     --out_root ./transfer_out
 
 # Step 2：真实数据微调（默认同跑 real_only_ft 基线与回放+L2-SP 迁移组，自动产出全部对比图与报告）
-python train_transfer.py --stage finetune \
+python train_transfer.py --task hartmann \
     --pretrain_weights ./transfer_out/weights/hartmann_transfer_pretrain_best.pth \
     --data_dir /path/to/real_capture \
     --z_unit wave --z_piston auto \
-    --ft_epochs 12 --sim_replay_ratio 0.4 --l2sp 5.0 \
+    --epochs 12 --lr 3e-4 --sim_replay_ratio 0.4 --l2sp 5.0 \
     --out_root ./transfer_out
 
-# 方式 B：一条命令跑完预训练 → 纯真实微调基线 → 迁移微调 → 在环闭环对比评估
-python train_transfer.py --stage all \
-    --init_weights weights/hartmann_best.pth \
+# 方式 B：一条命令顺序跑完闭环预训练 → 抗遗忘迁移微调与在环评估
+python train_pretrain.py --task ao --out_root ./transfer_demo \
+    --n_train 2400 --epochs 20 && \
+python train_transfer.py --task hartmann \
+    --pretrain_weights ./transfer_demo/weights/hartmann_transfer_pretrain_best.pth \
     --data_dir /path/to/real_capture \
-    --out_root ./transfer_out
+    --out_root ./transfer_demo
 
-# 无真实数据时快速验证整套机制（自动生成「合成真实采集替身」目录，仅用 ZerCof 标签）：
-python train_transfer.py --stage all --init_weights /path/to/static_psf_model.pth \
-    --demo_real_n 120 --out_root ./transfer_demo
-# 或极小规模冒烟测试（约 40s CPU）：
-python train_transfer.py --stage all --quick --out_root /tmp/transfer_smoke
+# 无真实数据时自动用合成替身演示；加 --quick 做完整冒烟测试（约 1 分钟 CPU）：
+python train_pretrain.py --task ao --quick --out_root /tmp/pre_smoke && \
+python train_transfer.py --task hartmann \
+    --pretrain_weights /tmp/pre_smoke/weights/hartmann_transfer_pretrain_best.pth \
+    --quick --out_root /tmp/pre_smoke
+
+# 可选：给微调传 --static_baseline_weights /path/to/static_psf_model.pth，
+# 报告与图件会额外纳入 static_init（未做闭环预训练的纯静态模型）对照组。
 ```
 
 **输出产物**（均位于 `<out_root>` 下）：
@@ -348,18 +350,18 @@ python train_transfer.py --stage all --quick --out_root /tmp/transfer_smoke
 - `transfer_report.md` / `transfer_report.json`：三组模型（若给了 `--init_weights` 还会额外纳入起点纯静态模型 `static_init` 作「未闭环预训练」对照）的真实测试指标、6 类闭环状态斜率精度与方向余弦、在环闭环 rollout 收敛/发散/DM 饱和率（含开启 `ClosedLoopSafetyGuard` 后的对照），全部测试池/随机种子固定，互不重叠；
 - `figures/` 下 4 张图。
 
-**重新评估 / 重出图（不重训）**：拿到报告和权重后，可用 `analyze_transfer.py` 按同一套固定测试池复现全部指标与图件；也适合改了增益区间、压力测试规模或图件排版后快速重出：
+**重新评估 / 重出图（不重训）**：拿到报告和权重后，可用 `analyze.py transfer` 按同一套固定测试池复现全部指标与图件；也适合改了增益区间、压力测试规模或图件排版后快速重出：
 
 ```bash
 # 完整复评（真实留出集 + 6 状态压力测试 + 4 组在环 rollout + 出图 + 报告），结果与训练时逐位一致
-python analyze_transfer.py --report ./transfer_out/transfer_report.json
+python analyze.py transfer --report ./transfer_out/transfer_report.json
 
 # 换增益/换压力测试规模重评，输出到新目录（不动原结果）
-python analyze_transfer.py --report ./transfer_out/transfer_report.json --out_root /tmp/reeval \
+python analyze.py transfer --report ./transfer_out/transfer_report.json --out_root /tmp/reeval \
     --rollout_gains 0.3,0.6,1.0 --rollout_episodes 48 --rollout_steps 16 --n_stress 960
 
 # 快速重出图：只评估部分模型并复用报告里已保存的 rollout 结果
-python analyze_transfer.py --report ./transfer_out/transfer_report.json --models pretrain,transfer_ft \
+python analyze.py transfer --report ./transfer_out/transfer_report.json --models pretrain,transfer_ft \
     --skip_rollout --out_root /tmp/reeval_fast
 ```
 
@@ -536,10 +538,10 @@ CLI 可用 `--w_pixel / --w_half / --w_flux / --w_centroid / --missing_boost` �
 
 ```bash
 # 冒烟测试（16/8/8 样本、2 epoch，验证全链路）
-python train.py --task shack --data sim --quick --num_workers 0
+python train_pretrain.py --task shack --data sim --quick --num_workers 0
 
 # 正式训练（默认结构 base_ch=32, dim=128, depth=6, heads=4）
-python train.py --task shack --data sim \
+python train_pretrain.py --task shack --data sim \
     --n_train 20000 --n_val 1000 --n_test 1000 \
     --batch_size 16 --epochs 50 --lr 1e-3 --num_workers 4
 
@@ -562,14 +564,14 @@ python -m datasets.shack --cache_dir data/shack_hard --n 20000 --seed 1 \
     --set d_over_r0='[0.8,1.6]' --set dropout_prob=0.05
 
 # 训练 / 测试（不指定 --n_train 时自动 80/10/10 切分；也可 --n_train 16000）
-python train.py --task shack --data cache --data_dir data/shack_20k \
+python train_pretrain.py --task shack --data cache --data_dir data/shack_20k \
     --batch_size 16 --epochs 50 --lr 1e-3
 
 python test.py --task shack --data cache --data_dir data/shack_20k \
     --weights weights/shack_best.pth
 ```
 
-> `train.py` 也支持 `--sim_set key=value`（可重复）直接覆盖在线仿真的 `ShackSimConfig` 字段，例如
+> `train_pretrain.py` 也支持 `--sim_set key=value`（可重复）直接覆盖在线仿真的 `ShackSimConfig` 字段，例如
 > `--sim_set d_over_r0='[0.8,1.6]' --sim_set flux_jitter='[0.8,1.0]'`。
 > 当 `data=cache` 时模型几何与标定增益自动读取缓存 `meta.json` 中的仿真配置，与缓存严格一致。
 
@@ -579,16 +581,18 @@ python test.py --task shack --data cache --data_dir data/shack_20k \
 文件名主干与原始图一致）时，可在仿真预训练权重上微调：
 
 ```bash
-python train.py --task shack --data real \
+python train_transfer.py --task shack --data real \
     --data_dir data/real_raw --target_dir data/real_clean_ref \
-    --init_weights weights/shack_best.pth \
-    --lr 2e-4 --epochs 20 --batch_size 8 --out_root runs/shack_finetune
+    --pretrain_weights weights/shack_best.pth \
+    --lr 2e-4 --epochs 20 --batch_size 8 --l2sp 1.0 --out_root runs/shack_finetune
 
-python test.py --task shack --weights runs/shack_finetune/weights/shack_best.pth
+python test.py --task shack --weights runs/shack_finetune/weights/shack_ft_best.pth
 ```
 
-- `--init_weights` 会从 checkpoint 的 `model_config` **自动继承网络结构参数**（`base_ch/dim/depth/heads/use_cell_mask`），
-  无需手动重复这些参数；若在命令行显式传了 `--dim` 等参数，则以命令行为准（结构不兼容时会给出明确报错）。
+- `--pretrain_weights`（也可写 `--init_weights`）会自动继承预训练 checkpoint 的网络结构与默认数据参数，
+  无需手动重复 `--dim/--depth` 等；通用微调支持 `--l2sp`（默认 0 关闭）相对预训练权重做参数锚定。
+  输出权重名为 `weights/<model_name>_ft_best.pth`，训练曲线与测试摘要带 `_ft` 后缀，避免覆盖同目录预训练权重。
+  （若希望微调后仍输出标准 `weights/shack_best.pth` 文件名，也可使用 `train_pretrain.py --init_weights ...` 走预训练入口。）
 - 默认选优指标是验证集**质心 RMSE**（`--select_metric cent_rmse`，单位 px，越小越好）；也可设为 `loss` 或 `psnr`（psnr 会自动转为越大越优）。
   其余任务默认选优指标仍为 `loss`（用 `--select_metric` 可覆盖）。
 - 训练产物（默认 `--out_root .`，即当前目录；`weights`/`logs`/`results` 在其下）：
@@ -660,34 +664,34 @@ python test.py --task shack --data real --data_dir path/to/raw \
 | **PSF → 哈特曼子孔径斜率反演** | `hartmann` | 在焦 + 离焦 PSF 图像对（无强闪烁导致的子孔径光斑缺失） | `HartmannFFNet` → `2N` 个子孔径 `(sx, sy)` 斜率（展平 `[x0,y0,...]`） | 无噪声、无强闪烁的理想相位梯度斜率（仿真相位梯度 / 实测 `HSSlop*.txt`），以及仿真真值 Zernike 系数 `coefs` |
 | **含噪/强闪烁哈特曼图像复原** | `shack` | 含噪声、强闪烁、部分子孔径暗格/缺失的哈特曼整幅图 | `ShackRestoreNet` → 复原后的干净完整哈特曼整幅图 | 干净完整目标图（`target`），COG 斜率与波前指标均相对目标参考图 COG 计算 |
 
-因此已移除旧的 `analyze_shack.py --psf_weights` 联合对比模式与所有 `joint_*` 跨任务输出。两个任务现在各有独立的分析脚本，同时共享底层代码与图件库：
+因此不提供跨任务联合对比（原历史 `analyze_shack.py --psf_weights` 已废弃），两个任务各有独立的分析子命令，同时共享底层代码与图件库：
 
 | 模块 / 脚本 | 定位与共享内容 |
 |---|---|
-| `analysis_common.py`（公共模块） | 两个分析脚本共用的**非绘图工程辅助**：`load_checkpoint`（读权重与配置）、`infer_batches`（批量推理）、`parse_kv_overrides` / `parse_img_scale`（参数解析）、`pick_representatives`（多准则代表样本去重挑选）、`save_json`（严格 JSON，NaN→null） |
+| `common/`（`checkpoint.py` / `runtime.py`，公共模块） | 训练与分析共用的工程辅助：统一 `load_checkpoint` / `load_model_from_checkpoint`（读权重并按 `model_config` 精确重建模型，合并原先 3 处重复实现）、`infer_batches`（批量推理）、`parse_kv_overrides` / `parse_img_scale` / `parse_shack_sim_overrides`、`pick_representatives`、`save_json`（严格 JSON，NaN→null） |
 | `models/hartmann_geometry.py`、`metrics/wavefront.py` | **公共几何与打分尺**：子孔径井字坐标 `build_circular_subap_coords` / 像素布局；`ZernikeSlopeBasis`（`coefs_from_slopes` / `wavefront_map`）、`slope_metrics`、`per_subaperture_slope_error`、`wavefront_errors_from_slopes`（只把**同一任务内部**的一组候选斜率投影到同一 Zernike 尺并与本任务参考比较） |
 | `metrics/shack.py` | **Shack 复原任务专属指标**：`ShackGeometry`（格内 COG 与 `slope_per_px` 标定增益）、PSNR/SSIM/质心 RMSE/光通量 CV/`shack_unlabeled_stats` |
 | `metrics/viz.py`（全部绘图唯一实现） | 分四层组织：① 公共基础原语（字体自适应、英寸绝对排版、散点、柱状、`plot_metric_boxstrip_grid` 箱线+散点分布图）；② 公共斜率/Zernike 分析图件（`plot_slope_scatter_error` 五联误差图、`plot_slope_quiver_panels`、`plot_wavefront_phase_and_residual`、`plot_zernike_modal_analysis`）；③ **Shack 专属图件**（`plot_shack_full_comparison`、`plot_shack_local_zoom`、`plot_shack_residual_maps`、`shack_statistical_figures`）；④ **PSF→斜率专属图件**（`plot_hartmann_psf_showcase`、`hartmann_statistical_figures`）。自动检测中文字体（无中文环境自动回退英文），复杂多面板采用英寸绝对定位与自动防溢出标题，避免重叠/裁切 |
-| `test.py` | 测试集批量指标评估入口，调用上述 `plot_*_test_suite`；**与两个分析脚本产出同一套统计分析图**（同时保留原有兼容文件名），不再手写绘图代码 |
-| `analyze_shack.py` | **只分析 Shack 图像去噪补全任务**：全幅三列/两列展示大图、缺失局部放大图，以及本任务内部的指标分布、误差抑制热力图、COG 斜率五联分析、Zernike 波前拟合与模态误差图。支持真实无标签帧与成对真实帧（`--target_dir`） |
-| `analyze_hartmann.py` | **只分析 PSF→斜率任务**：不 import Shack 模型/仿真/`ShackGeometry`，输出 PSF 对+斜率矢量展示大图、斜率五联误差图、斜率矢量叠加图、由预测斜率拟合的 2D 波前相位与残差、Zernike 模态误差与测试指标分布图 |
+| `test.py` | 测试集批量指标评估入口，调用上述 `plot_*_test_suite`；**与两个分析子命令产出同一套统计分析图**（同时保留原有兼容文件名），不再手写绘图代码 |
+| `analyze.py shack`（`analysis/shack.py`） | **只分析 Shack 图像去噪补全任务**：全幅三列/两列展示大图、缺失局部放大图，以及本任务内部的指标分布、误差抑制热力图、COG 斜率五联分析、Zernike 波前拟合与模态误差图。支持真实无标签帧与成对真实帧（`--target_dir`） |
+| `analyze.py hartmann`（`analysis/hartmann.py`） | **只分析 PSF→斜率任务**：不 import Shack 模型/仿真/`ShackGeometry`，输出 PSF 对+斜率矢量展示大图、斜率五联误差图、斜率矢量叠加图、由预测斜率拟合的 2D 波前相位与残差、Zernike 模态误差与测试指标分布图 |
 
-##### A. Shack 去噪补全独立分析（`analyze_shack.py`）
+##### A. Shack 去噪补全独立分析（`analyze.py shack`）
 
 ```bash
 # 1) 仿真有真值：全幅对比 + 局部放大 + 整套统计分析图
-python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_shack_out
+python analyze.py shack --weights weights/shack_best.pth --out_dir analysis_shack_out
 
 # 2) 真实无标签帧（自动识别 8/16-bit 位深缩放，自动切「补全前 / 补全后」两列）
-python analyze_shack.py --shack_weights weights/shack_best.pth \
+python analyze.py shack --weights weights/shack_best.pth \
     --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_shack_real
 
-# 3) 成对真实数据（按文件名排序一一对应；--shack_weights 也可简写为 --weights）
-python analyze_shack.py --weights weights/shack_best.pth \
+# 3) 成对真实数据（按文件名排序一一对应；--weights 与 --shack_weights 等价）
+python analyze.py shack --weights weights/shack_best.pth \
     --data real --data_dir raw_dir --target_dir clean_dir --out_dir analysis_shack_paired
 
 # 4) 测试更强湍流/缺失泛化：--sim_set 覆盖 ShackSimConfig 参数
-python analyze_shack.py --weights weights/shack_best.pth \
+python analyze.py shack --weights weights/shack_best.pth \
     --sim_set dropout_prob=0.08 --num_pool 60 --out_dir analysis_shack_hard
 ```
 
@@ -704,18 +708,18 @@ python analyze_shack.py --weights weights/shack_best.pth \
   - `shack_analysis_summary.json`：汇总指标与代表帧信息。
 - **真实无标签（`--data real` 且无 `--target_dir`）**：输出两列 `shack_overview.png`、无标签版 `shack_local_zoom_*.png`、无监督指标分布 `shack_metric_distributions.png`（光通量 CV、位移 RMS、低光通量格占比与补全成功率）、原始/复原 COG 矢量对比 `shack_slope_quiver.png` 与汇总 JSON；不计算 RMSE。
 
-##### B. PSF→斜率独立分析（`analyze_hartmann.py`）
+##### B. PSF→斜率独立分析（`analyze.py hartmann`）
 
 ```bash
 # 1) 仿真独立测试样本（自动按 ckpt model_config 恢复网络结构，默认 seed=2026 与训练错开）
-python analyze_hartmann.py --weights weights/hartmann_best.pth --out_dir analysis_hartmann_out
+python analyze.py hartmann --weights weights/hartmann_best.pth --out_dir analysis_hartmann_out
 
 # 2) 实测 PSF 目录（IFimg* / DFimg* / HSSlop*.txt）
-python analyze_hartmann.py --weights weights/hartmann_best.pth \
+python analyze.py hartmann --weights weights/hartmann_best.pth \
     --data real --data_dir path/to/psf_data --img_scale 255 --out_dir analysis_hartmann_real
 
 # 3) 更强入射湍流或更大 PSF 噪声下的鲁棒性图件（无需重训）
-python analyze_hartmann.py --weights weights/hartmann_best.pth \
+python analyze.py hartmann --weights weights/hartmann_best.pth \
     --wavefront 0.8 --noise 0.01 --num_pool 80 --out_dir analysis_hartmann_strong
 ```
 
@@ -775,7 +779,7 @@ python -m datasets.shack --calibrate_dir path/to/raw_frames \
 python -m datasets.shack --cache_dir data/shack_calib_sim --n 20000 --seed 0 \
     --set background_e=<建议值> --set read_noise_e='[下限,上限]' --set spot_fwhm_px=<建议值>
 
-python train.py --task shack --data cache --data_dir data/shack_calib_sim --epochs 50
+python train_pretrain.py --task shack --data cache --data_dir data/shack_calib_sim --epochs 50
 
 # 无标签真实帧测试域差
 python test.py --task shack --data real --data_dir path/to/raw_frames \
@@ -841,7 +845,7 @@ Model_Release(h);
 | 数据集封装（在线仿真 / v2 memmap 缓存 / 8/16-bit 真实帧 / 成对真实微调 / 噪声标定） | ✅ 已完成 |
 | 网络 `ShackRestoreNet`（固定格掩膜、残差跳连、TensorRT 友好算子） | ✅ 已完成 |
 | 损失 `ShackRestoreLoss`（全/半分辨率像素 Charbonnier + 光通量 + 可微质心 + 缺失加权） | ✅ 已完成 |
-| 训练 `train.py --task shack`（选优 `cent_rmse`、best ckpt 测试、结构保存、`split_indices` 复现、断点微调） | ✅ 已完成 |
+| 训练 `train_pretrain.py --task shack` / 微调 `train_transfer.py --task shack`（选优 `cent_rmse`、best ckpt 测试、结构保存、`split_indices` 复现、断点微调） | ✅ 已完成 |
 | 评估 `metrics/shack.py` + `test.py`（含无标签推理统计与全套图表） | ✅ 已完成 |
 | TensorRT 部署（`build_engine.py --model shack`、C 图像 API、`shack_tst`、CMake、sidecar） | ✅ 已完成（代码与桩测试验证） |
 | 真实数据对接（8/16-bit 无标签推理已跑通；噪声标定接口已实现；成对微调链路已冒烟验证） | ✅ 代码已完成（真实相机效果待实测数据验证） |
@@ -880,7 +884,7 @@ Model_Release(h);
 - **端到端 Python 冒烟**：`shack` 在线仿真训练/测试、memmap 缓存训练测试、成对真实数据（8-bit 输入 + 16-bit 目标混合）微调
   （`--init_weights` 结构继承）、成对数据外部 `val_dir/test_dir`（全给 / 只给 `test_dir` / 只给 `val_dir`）与 `test.py` 自动复现、
   8-bit 与 16-bit 真实 PNG 无标签推理、原有 `hartmann` quick 训练测试无回归、`test.py` 严格 JSON 与 0 缺失格 `N/A` 显示。
-- **切分与序列化断言**：多组参数下 train/val/test 索引零重叠、非空；`split_indices` 跨 `train.py` → `test.py` 复现一致；
+- **切分与序列化断言**：多组参数下 train/val/test 索引零重叠、非空；`split_indices` 跨 `train_pretrain.py` → `test.py` 复现一致；
   生成的 `.config.json` sidecar 与 checkpoint `model_config` 可完全复原模型。
 - **ONNX 与 `build_engine.py`**：PyTorch 2.15 下传 `dynamo=False` 成功导出 `shack`（`[1,1,256,256]→[1,1,256,256]`）和
   `hartmann` ONNX，`onnx.checker` 通过，无 `Div/Log/Sqrt/If/Loop`；用模拟 `trtexec` 脚本对完整 `main()` 流程验证：

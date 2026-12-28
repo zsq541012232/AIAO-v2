@@ -10,26 +10,25 @@
   ShackGeometry，也不与 Shack 任务做对比**。
 
 公共模块复用：
-- 工程辅助：`analysis_common.py`（读 checkpoint、批量推理、参数解析、JSON 序列化）
+- 工程辅助：`common`（checkpoint/runtime）（读 checkpoint、批量推理、参数解析、JSON 序列化）
 - 公共斜率与 Zernike 打分尺：`metrics/wavefront.py`（`ZernikeSlopeBasis`、`slope_metrics`、`wavefront_errors_from_slopes`）
 - 子孔径坐标几何：`models/hartmann_geometry.py`（`build_circular_subap_coords`）
 - 所有绘图实现：`metrics/viz.py`（与 `test.py --task hartmann` 共用同一套公共图件）
 
 示例：
     # 1) 仿真独立测试样本：PSF 展示大图 + 斜率五联误差 + 矢量场 + 2D 波前 + Zernike 模态 + 指标分布
-    python analyze_hartmann.py --weights weights/hartmann_best.pth --out_dir analysis_hartmann_out
+    python analyze.py hartmann --weights weights/hartmann_best.pth --out_dir analysis_hartmann_out
 
     # 2) 实测 PSF 目录（IFimg* / DFimg* / HSSlop*.txt）
-    python analyze_hartmann.py --weights weights/hartmann_best.pth \
+    python analyze.py hartmann --weights weights/hartmann_best.pth \
         --data real --data_dir path/to/hartmann_psf_data --img_scale 255 --out_dir analysis_hartmann_real
 
     # 3) 测试更强湍流 / 更大 PSF 噪声下的鲁棒性图件（不改网络结构）
-    python analyze_hartmann.py --weights weights/hartmann_best.pth \
+    python analyze.py hartmann --weights weights/hartmann_best.pth \
         --wavefront 0.8 --noise 0.01 --out_dir analysis_hartmann_strong
 """
 from __future__ import annotations
 
-import argparse
 import os
 
 import numpy as np
@@ -38,14 +37,12 @@ import torch
 from datasets.simulate import make_simulated_dataset
 from metrics.wavefront import ZernikeSlopeBasis, slope_metrics
 from metrics.viz import setup_cjk_font, hartmann_statistical_figures
-from models.hartmann import HartmannFFNet
 from models.hartmann_geometry import build_circular_subap_coords, grid_spacing_from_coords
 
-from analysis_common import (parse_img_scale, load_checkpoint, infer_batches, save_json)
+from common import load_model_from_checkpoint, parse_img_scale, infer_batches, save_json
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="PSF → 哈特曼子孔径斜率反演任务专属实验分析与展示图生成")
+def add_hartmann_analysis_args(p):
     p.add_argument("--weights", "--hartmann_weights", dest="weights", type=str, required=True,
                    help="HartmannFFNet 权重 (.pth)")
     p.add_argument("--data", choices=["sim", "real"], default="sim",
@@ -67,23 +64,18 @@ def parse_args():
     p.add_argument("--seed", type=int, default=2026, help="独立测试仿真随机种子（默认与训练 seed 错开）")
     p.add_argument("--no_zh", action="store_true", help="强制英文图注（默认自动检测中文字体）")
     p.add_argument("--dpi", type=int, default=170)
-    return p.parse_args()
+    return p
 
 
-def main():
-    args = parse_args()
+def run_hartmann_analysis(args):
     zh = False if args.no_zh else None
     setup_cjk_font()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.out_dir, exist_ok=True)
 
-    ck, sd, mcfg, sa, meta_ck = load_checkpoint(args.weights, device)
-    num_subap = int(mcfg.get("num_subap") or sa.get("num_subap") or 148)
-    in_ch = int(mcfg.get("in_channels") or 2)
-    base_ch = mcfg.get("base_ch") or (sa.get("base_ch") if sa.get("base_ch") else 24)
-    net = HartmannFFNet(num_subap=num_subap, in_channels=in_ch, base_ch=int(base_ch)).to(device)
-    net.load_state_dict(sd, strict=True)
-    net.eval()
+    net, info = load_model_from_checkpoint(args.weights, device=device, task="hartmann")
+    mcfg, sa, meta_ck = info["model_config"], info["saved_args"], info["meta"]
+    num_subap = int(info["cfg"]["num_subap"])
 
     image_size = int(args.image_size or meta_ck.get("image_size") or sa.get("image_size") or 256)
     extent = float(args.extent if args.extent is not None else (meta_ck.get("extent") or sa.get("extent") or 4.8))

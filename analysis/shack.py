@@ -6,28 +6,27 @@
   输出复原后的干净完整哈特曼图像。
 - 本脚本**只加载 Shack 复原模型**，只在本任务内部比较「原始输入基线 vs 网络复原图」相对
   「本任务干净目标参考图」的差异，**不加载 PSF→斜率模型，也不做跨任务链路对比**。
-- PSF→斜率任务（`HartmannFFNet`）请使用独立的 `analyze_hartmann.py`。
+- PSF→斜率任务（`HartmannFFNet`）请使用独立的 `analyze.py hartmann`。
 
 公共模块复用：
-- 工程辅助（权重读取、批量推理、参数解析、代表样本挑选、JSON）：`analysis_common.py`
+- 工程辅助（权重读取、批量推理、参数解析、代表样本挑选、JSON）：`common`（checkpoint/runtime）
 - 指标与几何：`metrics/shack.py`（Shack 专属）、`metrics/wavefront.py`（Zernike 公共尺）
 - 所有绘图实现：`metrics/viz.py`（与 `test.py --task shack` 共用同一套公共图件）
 
 示例：
     # 1) 仿真有真值：全幅对比 + 局部放大 + 整套统计分析图（指标分布/残差热力/斜率误差/Zernike）
-    python analyze_shack.py --shack_weights weights/shack_best.pth --out_dir analysis_shack_out
+    python analyze.py shack --shack_weights weights/shack_best.pth --out_dir analysis_shack_out
 
     # 2) 真实无标签帧：自动切两列大图 + 无标签统计分布与斜率矢量对比
-    python analyze_shack.py --shack_weights weights/shack_best.pth \
+    python analyze.py shack --shack_weights weights/shack_best.pth \
         --data real --data_dir path/to/raw_frames --img_scale auto --out_dir analysis_shack_real
 
     # 3) 成对真实数据（输入目录 + 干净参考目录，按文件名排序一一对应）
-    python analyze_shack.py --shack_weights weights/shack_best.pth \
+    python analyze.py shack --shack_weights weights/shack_best.pth \
         --data real --data_dir raw_dir --target_dir clean_dir --out_dir analysis_shack_paired
 """
 from __future__ import annotations
 
-import argparse
 import os
 from dataclasses import fields
 
@@ -40,15 +39,13 @@ from metrics.shack import ShackGeometry, shack_batch_stats, shack_unlabeled_stat
 from metrics.viz import (setup_cjk_font, plot_shack_full_comparison, plot_shack_local_zoom,
                          plot_metric_boxstrip_grid, plot_slope_quiver_panels,
                          shack_statistical_figures, PALETTE, tr)
-from models.shack import ShackRestoreNet
 
-from analysis_common import (parse_kv_overrides, parse_img_scale, load_checkpoint,
-                             infer_batches, pick_representatives, save_json)
+from common import (infer_batches, load_model_from_checkpoint, parse_img_scale,
+                    parse_kv_overrides, pick_representatives, save_json)
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="Shack-Hartmann 图像去噪补全任务专属实验分析与展示图生成")
-    p.add_argument("--shack_weights", "--weights", dest="shack_weights", type=str, required=True,
+def add_shack_analysis_args(p):
+    p.add_argument("--weights", "--shack_weights", dest="shack_weights", type=str, required=True,
                    help="ShackRestoreNet 权重 (.pth)")
     p.add_argument("--out_dir", type=str, default="analysis_shack_out", help="输出目录")
     p.add_argument("--data", choices=["sim", "real"], default="sim",
@@ -70,31 +67,20 @@ def parse_args():
     p.add_argument("--seed", type=int, default=300, help="候选池随机种子")
     p.add_argument("--no_zh", action="store_true", help="强制使用英文图注（默认自动检测中文字体）")
     p.add_argument("--dpi", type=int, default=160)
-    return p.parse_args()
+    return p
 
 
 def load_shack_model(ckpt_path, device, args):
-    ck, sd, mcfg, sa, meta = load_checkpoint(ckpt_path, device)
-    cfg = dict(
-        num_subap=int(args.num_subap or mcfg.get("num_subap") or sa.get("num_subap") or 148),
-        cell_px=int(args.cell_px or mcfg.get("cell_px") or sa.get("cell_px") or 16),
-        image_size=int(args.image_size or mcfg.get("image_size") or sa.get("image_size") or 256),
-        outer_radius=float(args.outer_radius or mcfg.get("outer_radius") or sa.get("outer_radius") or 0.90),
-        in_channels=int(mcfg.get("in_channels") or 1),
-        base_ch=int(mcfg.get("base_ch") or (sa.get("base_ch") if sa.get("base_ch") else 32)),
-        dim=int(mcfg.get("dim") or (sa.get("dim") or 128)),
-        depth=int(mcfg.get("depth") or (sa.get("depth") or 6)),
-        heads=int(mcfg.get("heads") or (sa.get("heads") or 4)),
-        use_cell_mask=bool(mcfg.get("use_cell_mask", not sa.get("no_cell_mask", False))),
-    )
-    net = ShackRestoreNet(**cfg).to(device)
-    net.load_state_dict(sd, strict=True)
-    net.eval()
+    overrides = dict(num_subap=args.num_subap, cell_px=args.cell_px,
+                     image_size=args.image_size, outer_radius=args.outer_radius)
+    net, info = load_model_from_checkpoint(
+        ckpt_path, device=device, task="shack", overrides=overrides)
+    cfg, meta, sa = info["cfg"], info["meta"], info["saved_args"]
     geom = ShackGeometry(
         num_subap=cfg["num_subap"], cell_px=cfg["cell_px"], image_size=cfg["image_size"],
         outer_radius=cfg["outer_radius"], slope_per_px=meta.get("slope_per_px"),
         spot_fwhm_px=meta.get("spot_fwhm_px", 3.0))
-    return net, ck, geom, meta, sa
+    return net, info["ckpt"], geom, meta, sa
 
 
 def build_cfg_sim(geom, sa, extra_sim_set):
@@ -107,8 +93,7 @@ def build_cfg_sim(geom, sa, extra_sim_set):
     return ShackSimConfig(**base)
 
 
-def main():
-    args = parse_args()
+def run_shack_analysis(args):
     zh = False if args.no_zh else None
     setup_cjk_font()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

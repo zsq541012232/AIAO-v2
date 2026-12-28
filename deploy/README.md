@@ -16,12 +16,12 @@
 
 ```
 # 斜率模型（--task hartmann）
-train.py                 → weights/hartmann_best.pth
+train_pretrain.py        → weights/hartmann_best.pth
 deploy/build_engine.py   → weights/hartmann.onnx → weights/hartmann.engine + hartmann.config.json
 deploy/*.cpp             → model_infer.dll / libmodel_infer.so + api_tst + shack_tst
 
 # Shack 子孔径去噪补全模型（--task shack）
-train.py --task shack    → weights/shack_best.pth
+train_pretrain.py --task shack    → weights/shack_best.pth
 deploy/build_engine.py   → weights/shack.onnx     → weights/shack.engine + shack.config.json
 ```
 
