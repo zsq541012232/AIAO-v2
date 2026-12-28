@@ -63,6 +63,10 @@ def load_real_datasets(args, basis):
         test_ds = ZernikeLabeledSlopeDataset(args.data_dir, te_idx, **kw)
     if len(train_ds) < 1:
         raise ValueError("真实训练集为空，请检查 --data_dir 图像与 ZerCof/HSSlop 标签配对")
+    if len(val_ds) < 1 or len(test_ds) < 1:
+        raise ValueError(
+            f"真实验证/测试集为空（train/val/test={len(train_ds)}/{len(val_ds)}/{len(test_ds)}），"
+            "请检查 --val_dir / --test_dir 或 --val_ratio / --test_ratio 与样本数是否匹配")
     return train_ds, val_ds, test_ds
 
 
@@ -71,6 +75,8 @@ _load_real_datasets = load_real_datasets
 
 
 def real_val_arrays(ds):
+    if len(ds) < 1:
+        raise ValueError("real_val_arrays 收到空数据集")
     Xs, Ys = [], []
     for i in range(len(ds)):
         x, y = ds[i]
@@ -240,6 +246,8 @@ def evaluate_and_report(models_map, labels, args, sim, basis, device, test_ds,
                         cached_rollouts=None, cached_guard_rollout=None,
                         guard_config=None, verbose=True):
     """统一综合评估：真实留出集 + 闭环仿真压力测试 + 模型在环 rollout + 出图 + 报告。"""
+    if len(test_ds) < 1:
+        raise ValueError("evaluate_and_report 收到空的 test_ds，无法计算留出集指标")
     out_root = out_root or args.out_root
     fig_dir = os.path.join(out_root, "figures")
     os.makedirs(fig_dir, exist_ok=True)

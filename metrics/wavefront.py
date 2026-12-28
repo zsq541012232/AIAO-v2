@@ -10,7 +10,7 @@ import math
 import numpy as np
 
 from models.hartmann_geometry import grid_spacing_from_coords
-from datasets.simulate import _radial_poly, _zernike_modes
+from datasets.simulate import _zernike_modes
 
 
 class ZernikeSlopeBasis:

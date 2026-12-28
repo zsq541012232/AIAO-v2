@@ -63,14 +63,14 @@ class ShackGeometry:
         self.num_subap = int(num_subap)
         self.cell_px = int(cell_px)
         self.image_size = int(image_size)
-        self.outer_radius = float(outer_radius)
         self.layout = build_subap_pixel_layout(num_subap, cell_px, image_size, outer_radius)
+        self.outer_radius = float(self.layout["outer_radius"])
         self.y0, self.x0, self.ar, self.flat_idx = subap_cell_slices(self.layout)
-        self.coords = build_circular_subap_coords(num_subap, outer_radius)
+        self.coords = build_circular_subap_coords(num_subap, self.outer_radius)
         if slope_per_px is None:
             from datasets.shack_sim import get_optics
             opt = get_optics(cell_px, spot_fwhm_px, sigma_blur_px, num_subap,
-                             image_size, outer_radius)
+                             image_size, self.outer_radius)
             slope_per_px = opt.slope_per_px
         self.slope_per_px = float(slope_per_px)
         self.n_max = int(n_max)
@@ -173,7 +173,6 @@ def shack_batch_stats(pred, target, geom, missing=None, cog_input=None,
             n_ok > 0, np.divide((err2 * (~m)).sum(axis=1), np.maximum(n_ok, 1)) ** 0.5, np.nan)
 
         # 光通量：相对误差与格间均匀度（CV）
-        ft_s = np.maximum(ft, 1e-12)
         per["flux_rel"] = np.mean(np.abs(fp - ft) / (ft + 0.05), axis=1)
         per["flux_cv"] = fp.std(axis=1) / np.maximum(fp.mean(axis=1), 1e-12)
         per["missing_frac"] = m.mean(axis=1)

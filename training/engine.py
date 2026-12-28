@@ -120,10 +120,13 @@ class CheckpointTracker:
         os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
 
     def record(self, row, metric_value, model, meta, epoch_note=""):
-        """追加一行日志并落盘；若 metric_value 更优则保存 checkpoint。返回是否刷新最优。"""
+        """追加一行日志并落盘；若 metric_value 有限且更优则保存 checkpoint。返回是否刷新最优。"""
         self.history.append(row)
         pd.DataFrame(self.history).to_csv(self.csv_path, index=False)
         cur = float(metric_value)
+        if not np.isfinite(cur):
+            print(f"    警告：{self.select_metric}={cur} 非有限值，跳过保存 checkpoint", flush=True)
+            return False
         improved = cur < self.best
         if improved:
             self.best = cur
@@ -134,6 +137,10 @@ class CheckpointTracker:
 
     def load_best(self, model, device, verbose=True):
         from common import load_checkpoint
+        if not os.path.isfile(self.ckpt_path):
+            raise RuntimeError(
+                f"训练未产生可用的最优权重文件（{self.ckpt_path}），"
+                f"可能所有 epoch 的 {self.select_metric} 均为非有限值，请检查学习率与数据")
         _, sd, _, _, _ = load_checkpoint(self.ckpt_path, device="cpu")
         model.load_state_dict(sd)
         model.eval()

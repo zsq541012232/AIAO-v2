@@ -7,9 +7,11 @@
 //     图像模型 (kind=1): input [1,1,H,W]     -> output [1,1,H,W]
 //
 //   预处理约定：
-//     kind=0（斜率）：x = raw / 255 + 两通道各自质心归中（见 tensorrt_infer.cpp 常量）
+//     kind=0（斜率）：x = raw / divisor + 两通道各自质心归中；divisor/center/center_thr
+//       自动从 <engine>.config.json sidecar 读取（缺省 255 / true / 0.05），可用 Model_InferEx 覆盖 divisor。
 //     kind=1（Shack 图像）：x = raw / img_scale，可选裁剪到 [0,1]；
-//       绝不做质心归中（微透镜晶格位置固定）。img_scale<=0 时默认 255（U8）或 65535（U16）。
+//       绝不做质心归中（微透镜晶格位置固定）。img_scale<=0 时用 sidecar 的 u8_scale/u16_scale（缺省 255/65535）。
+//   zernike 系数模型不受 C++ 接口支持。
 //
 //   统一返回码（所有返回 int 的推理接口）：
 //      >0 : 成功，实际写入 out 的 float 个数（斜率为 L，Shack 图像为 H*W）
@@ -58,12 +60,20 @@ MODEL_API int MODEL_CALL Model_Infer(void* handle,
                                      float* out_vector,
                                      int out_max_len);
 
+// 斜率单次推理（带运行时 img_scale 覆盖）：img_scale <= 0 时使用 sidecar 的 divisor，>0 时覆盖之
+MODEL_API int MODEL_CALL Model_InferEx(void* handle,
+                                       const unsigned char* img_if,
+                                       const unsigned char* img_podf,
+                                       float* out_vector,
+                                       int out_max_len,
+                                       float img_scale);
+
 // Shack 子孔径阵列图像去噪补全（仅 kind=1 模型可调用）
 //   img         : H*W 个原始读数，row-major，尺寸须等于 engine 输入 H*W
 //                 U8 传 8-bit 图像，U16 传 16-bit 图像（unsigned short 主机端自然字节序）
 //   out_img     : 输出缓冲，至少 out_max_len 个 float；成功时写入 H*W 个恢复像素（[0,1] 量级）
 //   out_max_len : 输出缓冲容量（建议先调 Model_GetOutputSize 获取 H*W）
-//   img_scale   : 归一化除数；传 <=0 使用默认（U8: 255.0，U16: 65535.0）
+//   img_scale   : 归一化除数；传 <=0 使用 sidecar 的 u8_scale / u16_scale（缺省 U8: 255.0，U16: 65535.0）
 //                 例如相机 12-bit 有效位深但放在 16-bit 容器里时，可显式传 4095.0
 //   输出默认已裁剪到 [0,1]；若需不裁剪的线性缩放，请使用 TensorRTInfer::inferImage(16) C++ 接口
 // 返回值：成功返回 H*W，其余见上方统一返回码

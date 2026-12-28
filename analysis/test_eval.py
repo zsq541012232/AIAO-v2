@@ -95,6 +95,45 @@ def _struct_overrides(args):
     return ov
 
 
+def _measure_single_sample_latency(net, dataset, device, num_workers, n, max_samples=128):
+    """用 batch_size=1 实测逐样本前向延迟（秒），返回长度 n 的数组。
+
+    前 min(n, max_samples) 个样本逐一实测，超出 max_samples 的剩余样本取实测均值，
+    避免把「整批耗时 / batch_size」伪装成逐样本延迟。
+    """
+    from torch.utils.data import DataLoader, Subset
+    m = min(int(n), int(max_samples))
+    if m <= 0:
+        return np.zeros(max(int(n), 0), dtype=np.float64)
+    sub = Subset(dataset, list(range(m)))
+    loader = DataLoader(sub, batch_size=1, shuffle=False, num_workers=int(num_workers or 0))
+    net.eval()
+    times = []
+    with torch.no_grad():
+        it = iter(loader)
+        first = next(it)
+        imgs0 = first["input"] if isinstance(first, dict) else first[0]
+        x0 = imgs0.to(device)
+        for _ in range(3):
+            _ = net(x0)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        # 首帧单独计时后，接着遍历剩余 m-1 帧（避免重新迭代 DataLoader 多取第 1 帧）
+        for x in [x0] + [
+                (b["input"] if isinstance(b, dict) else b[0]).to(device) for b in it]:
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            _ = net(x)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            times.append(time.perf_counter() - t0)
+    lat = np.full(n, float(np.mean(times)), dtype=np.float64)
+    lat[:len(times)] = times
+    return lat
+
+
 def run_test(args):
     results_dir = os.path.join(args.out_root, "results")
     samples_dir = os.path.join(results_dir, f"{args.task}_samples_plots")
@@ -173,7 +212,8 @@ def run_test(args):
             "shack", data=data_mode, data_dir=data_dir,
             batch_size=batch_size, num_workers=num_workers, seed=seed, **kw)
     else:
-        img_scale = parse_img_scale(args.img_scale, 255.0)
+        # 非 shack 任务默认沿用训练保存的 img_scale（如 16-bit 的 65535 或 0=不缩放），显式 --img_scale 优先
+        img_scale = parse_img_scale(args.img_scale, saved_args.get("img_scale", 255.0))
         kw = dict(
             extent=_pick(args.extent, saved_args, "extent", 4.8),
             noise_std=_pick(args.noise, saved_args, "noise", 0.002),
@@ -193,10 +233,12 @@ def run_test(args):
             num_modes=_pick(args.num_modes, saved_args, "num_modes", 35),
             use_log_preprocess=not (args.no_log or saved_args.get("no_log", False)), **kw)
 
-    preds, trues, lat, imgs_all = [], [], [], []
+    preds, trues, imgs_all = [], [], []
     aux_all = {"missing": [], "cog_input": [], "centroid": [], "slope": []}
     names_all = []
     has_target = True
+    batch_ms = []
+    n_batch_samples = 0
 
     first_batch = next(iter(test_loader))
     first_in = first_batch["input"] if isinstance(first_batch, dict) else first_batch[0]
@@ -229,8 +271,8 @@ def run_test(args):
             out = net(imgs_gpu)
             if device.type == "cuda":
                 torch.cuda.synchronize()
-            per = (time.perf_counter() - t0) / bs
-            lat.extend([per] * bs)
+            batch_ms.append((time.perf_counter() - t0) * 1e3)
+            n_batch_samples += bs
             preds.append(out.cpu().numpy())
             imgs_all.append(imgs.numpy())
             if targets is not None:
@@ -241,8 +283,11 @@ def run_test(args):
     T = np.concatenate(trues, 0) if has_target and trues else None
     aux = {k: np.concatenate(v, 0) for k, v in aux_all.items() if v}
     n = len(P)
+    lat = _measure_single_sample_latency(net, test_loader.dataset, device, num_workers, n)
     mean_lat_ms = float(np.mean(lat) * 1e3)
-    print(f">>> 推理完成：{n} 个样本，平均单样本延迟 {mean_lat_ms:.2f} ms")
+    batch_per_sample_ms = (sum(batch_ms) / max(n_batch_samples, 1))
+    print(f">>> 推理完成：{n} 个样本，batch=1 实测平均单样本延迟 {mean_lat_ms:.2f} ms，"
+          f"批量摊薄耗时 {batch_per_sample_ms:.2f} ms/样本")
 
     if args.task == "shack":
         geom = ShackGeometry(

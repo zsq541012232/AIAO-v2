@@ -76,7 +76,7 @@ class SafetyGuardConfig:
 
     max_step_per_mode: float = 0.08    # 单步单模态指令增量绝对值上限（0 关闭）
     max_step_total_rms: float = 0.20   # 单步模态增量总 L2 范数上限（0 关闭）
-    max_slope_norm: float = 0.0        # 可选：单子孔径预测斜率幅值上限（0 关闭）
+    max_slope_norm: float = 0.0        # 可选：单子孔径预测斜率矢量幅值 (sqrt(sx²+sy²)) 上限（0 关闭）
 
     def to_dict(self):
         return asdict(self)
@@ -88,12 +88,38 @@ class ClosedLoopSafetyGuard:
     def __init__(self, cfg: SafetyGuardConfig | None = None):
         self.cfg = cfg or SafetyGuardConfig()
 
+    def limit_slopes(self, slopes):
+        """限制网络预测斜率 [B, 2N]（或 [2N]）中每个子孔径 (sx, sy) 的矢量幅值。
+
+        非有限样本整行置 0；当 max_slope_norm > 0 时，把幅值超过上限的子孔径斜率矢量
+        等比缩放到上限（保持方向不变），避免异常大图斑/噪声引起的斜率尖峰直接驱动 DM。
+        返回 (限幅后斜率, stats dict)。
+        """
+        s = np.array(slopes, dtype=np.float64, copy=True)
+        single = (s.ndim == 1)
+        s2 = s.reshape(1, -1) if single else s
+        if s2.shape[1] % 2 != 0:
+            raise ValueError(f"斜率向量长度必须为偶数 2N，收到 {s2.shape[1]}")
+        n_sub = s2.shape[1] // 2
+        bad = ~np.isfinite(s2).all(axis=1)
+        if bad.any():
+            s2[bad] = 0.0
+        n_clip_slope = 0
+        lim = float(self.cfg.max_slope_norm or 0.0)
+        if lim > 0:
+            s3 = s2.reshape(-1, n_sub, 2)
+            nrm = np.linalg.norm(s3, axis=-1)
+            scale = np.minimum(1.0, lim / (nrm + 1e-12))
+            n_clip_slope = int((scale < 1.0 - 1e-12).any(axis=1).sum())
+            s2 = (s3 * scale[:, :, None]).reshape(-1, 2 * n_sub)
+        stats = dict(n_rejected=int(bad.sum()), n_clip_slope=n_clip_slope)
+        return (s2[0] if single else s2), stats
+
     def limit_increment(self, du_cmd):
         """输入控制器提议的 DM 模态增量 [B, N_ctrl]（已含回路增益 g），输出安全增量与统计。"""
         du = np.array(du_cmd, dtype=np.float64, copy=True)
         single = (du.ndim == 1)
         du2 = du.reshape(1, -1) if single else du
-        b = du2.shape[0]
 
         bad = ~np.isfinite(du2).all(axis=1)
         if bad.any():
@@ -167,6 +193,9 @@ def run_closed_loop_rollout(model, sim, n_episodes=48, steps=16, gains=(0.4, 0.7
         cos_sum, cos_cnt = 0.0, 0
         sat_any = np.zeros(n_episodes, dtype=bool)
         guard_rej = 0
+        guard_clip_slope = 0
+        if use_guard and guard is None:
+            guard = ClosedLoopSafetyGuard()
 
         for t in range(steps + 1):
             a_dm, sat = sim.apply_dm(d_cmd, R_dm)
@@ -182,6 +211,9 @@ def run_closed_loop_rollout(model, sim, n_episodes=48, steps=16, gains=(0.4, 0.7
 
             images = sim.render_images(r, rng)
             pred = _infer_batches(model, images, device, batch_size=batch_size)   # [B, 2N]
+            if use_guard and guard is not None and guard.cfg.max_slope_norm > 0:
+                pred, st_s = guard.limit_slopes(pred)
+                guard_clip_slope += st_s["n_clip_slope"]
             u_hat_c = (pred @ sim.R_recon.T).astype(np.float64)               # [B, N_ctrl]
 
             # 方向一致性：预测可控模态向量与真实残余可控投影的余弦
@@ -194,8 +226,6 @@ def run_closed_loop_rollout(model, sim, n_episodes=48, steps=16, gains=(0.4, 0.7
 
             du_c = g * u_hat_c
             if use_guard:
-                if guard is None:
-                    guard = ClosedLoopSafetyGuard()
                 du_c, st = guard.limit_increment(du_c)
                 guard_rej += st["n_rejected"]
             else:
@@ -227,6 +257,7 @@ def run_closed_loop_rollout(model, sim, n_episodes=48, steps=16, gains=(0.4, 0.7
             stroke_sat_rate=float(sat_any.mean()),
             dir_cos_mean=float(cos_sum / max(cos_cnt, 1)),
             guard_reject_count=int(guard_rej),
+            guard_slope_clip_count=int(guard_clip_slope),
         )
         out[str(g)] = dict(
             metrics=metrics,

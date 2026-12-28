@@ -37,7 +37,7 @@ import torch
 from datasets.simulate import make_simulated_dataset
 from metrics.wavefront import ZernikeSlopeBasis, slope_metrics
 from metrics.viz import setup_cjk_font, hartmann_statistical_figures
-from models.hartmann_geometry import build_circular_subap_coords, grid_spacing_from_coords
+from models.hartmann_geometry import build_circular_subap_coords
 
 from common import load_model_from_checkpoint, parse_img_scale, infer_batches, save_json
 
@@ -74,7 +74,7 @@ def run_hartmann_analysis(args):
     os.makedirs(args.out_dir, exist_ok=True)
 
     net, info = load_model_from_checkpoint(args.weights, device=device, task="hartmann")
-    mcfg, sa, meta_ck = info["model_config"], info["saved_args"], info["meta"]
+    sa, meta_ck = info["saved_args"], info["meta"]
     num_subap = int(info["cfg"]["num_subap"])
 
     image_size = int(args.image_size or meta_ck.get("image_size") or sa.get("image_size") or 256)
@@ -157,6 +157,14 @@ def run_hartmann_analysis(args):
     print(f">>> 全部图件与 JSON 已保存至: {os.path.abspath(args.out_dir)}")
     for f in summary_stat["files"]:
         print("    -", os.path.basename(f))
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="PSF → 哈特曼子孔径斜率反演（HartmannFFNet）独立实验分析")
+    add_hartmann_analysis_args(p)
+    args = p.parse_args(argv)
+    return run_hartmann_analysis(args)
 
 
 if __name__ == "__main__":

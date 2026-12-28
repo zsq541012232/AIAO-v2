@@ -293,5 +293,13 @@ def run_shack_analysis(args):
         print("    -", os.path.basename(f))
 
 
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="Shack-Hartmann 子孔径阵列图像去噪补全独立实验分析")
+    add_shack_analysis_args(p)
+    args = p.parse_args(argv)
+    return run_shack_analysis(args)
+
+
 if __name__ == "__main__":
     main()

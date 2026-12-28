@@ -9,9 +9,12 @@
 //   kShackImage  : input [1, 1, H, W]     float32, output [1, 1, H, W] float32
 //
 // 预处理差异（重要）：
-//   - kSlopes     : raw / 255 + 在焦/离焦各自质心归中（双线性亚像素平移）
-//   - kShackImage : 仅 raw / img_scale（u8 默认 255，u16 默认 65535）+ 可选裁剪 [0,1]，
-//                   绝不做质心归中！微透镜晶格位置固定，整幅平移会破坏子孔径对应关系。
+//   - kSlopes     : 默认 raw / divisor + 在焦/离焦各自质心归中（双线性亚像素平移）。
+//                   divisor / center / center_thr 自动从 <engine>.config.json sidecar 读取，
+//                   缺省回退 255 / true / 0.05；infer 可选 img_scale 参数临时覆盖 divisor。
+//   - kShackImage : 仅 raw / img_scale + 可选裁剪 [0,1]，绝不做质心归中！
+//                   img_scale<=0 时使用 sidecar 的 u8_scale / u16_scale（缺省 255 / 65535）。
+// 仅支持斜率模型与 Shack 图像模型；zernike 系数模型会被 build_engine.py 和 loadEngine 拒绝。
 // ---------------------------------------------------------------------------
 #include <mutex>
 #include <string>
@@ -42,22 +45,23 @@ public:
     TensorRTInfer(const TensorRTInfer&) = delete;
     TensorRTInfer& operator=(const TensorRTInfer&) = delete;
 
-    // 加载并反序列化 engine 文件（按 input/output 形状自动识别模型类型）
+    // 加载并反序列化 engine 文件（结合 sidecar 与 input/output 形状识别并校验模型类型）
     bool loadEngine(const std::string& engine_path);
 
     // 斜率推理：输入两幅 8-bit 原始 PSF 读数，输出 [x0,y0,x1,y1,...]
+    // img_scale > 0 时临时覆盖 sidecar 的 divisor，<=0 使用 sidecar 配置。
     // 仅当 kind()==kSlopes 时可用，否则返回 false
     bool infer(const unsigned char* img_if, const unsigned char* img_podf,
-               std::vector<float>& slopes);
+               std::vector<float>& slopes, float img_scale = 0.0f);
 
     // Shack 图像去噪补全：输入 H*W 的 8-bit / 16-bit 原始读数（row-major），
     // 输出 H*W 的 float 恢复图（顺序与原图逐像素对应）。
-    // img_scale <= 0 时取默认 255.0f（U8）或 65535.0f（U16）；clip01 为 true 时裁剪到 [0,1]。
+    // img_scale <= 0 时使用 sidecar 默认（缺省 255.0f U8 / 65535.0f U16）；clip01 为 true 时裁剪到 [0,1]。
     // 不做质心归中。仅当 kind()==kShackImage 时可用。
     bool inferImage(const unsigned char* img, std::vector<float>& out_img,
-                    float img_scale = 255.0f, bool clip01 = true);
+                    float img_scale = 0.0f, bool clip01 = true);
     bool inferImage16(const unsigned short* img, std::vector<float>& out_img,
-                      float img_scale = 65535.0f, bool clip01 = true);
+                      float img_scale = 0.0f, bool clip01 = true);
 
     ModelKind kind() const { return kind_; }
     void getInputDims(int& channels, int& height, int& width) const {
@@ -70,7 +74,7 @@ public:
 
 private:
     void preprocess(const unsigned char* img_if, const unsigned char* img_podf,
-                    float* input_buffer);
+                    float* input_buffer, float img_scale_override = 0.0f);
 
     template <typename T>
     void scale_image_to_float(const T* src, float scale, bool clip01,
@@ -95,6 +99,12 @@ private:
     int nb_bindings_ = 0;
 
     ModelKind kind_ = ModelKind::kSlopes;
+    // 预处理参数：优先来自 sidecar <engine>.config.json，无 sidecar 时用上述默认值
+    float slope_divisor_ = 255.0f;
+    bool  slope_center_ = true;
+    float slope_center_thr_ = 0.05f;
+    float shack_u8_scale_ = 255.0f;
+    float shack_u16_scale_ = 65535.0f;
     std::mutex mtx_;                         // 保护共享 context_ / stream_ / host & device buffer
 
     int input_size_ = 0;      // 输入元素总数 = C*H*W

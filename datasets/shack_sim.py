@@ -36,13 +36,14 @@ import argparse
 import json
 import math
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import numpy as np
 from scipy import fft as sfft
 
 from models.hartmann_geometry import (build_subap_pixel_layout,
-                                      cell_centroids_np)
+                                      cell_centroids_np,
+                                      resolve_outer_radius)
 
 
 # ===========================================================================
@@ -90,6 +91,7 @@ class ShackSimConfig:
             v = getattr(self, k)
             if isinstance(v, list):
                 setattr(self, k, tuple(v))
+        self.outer_radius = resolve_outer_radius(self.num_subap, self.outer_radius)
         if abs(self.cell_px * self.spot_fwhm_px - round(self.cell_px * self.spot_fwhm_px)) > 1e-6:
             raise ValueError("cell_px * spot_fwhm_px 必须为整数（探测器像素采样）")
         m = int(round(self.cell_px * self.spot_fwhm_px))

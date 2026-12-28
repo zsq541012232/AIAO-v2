@@ -55,11 +55,21 @@ AIAO-v2/
 ## 环境
 
 ```bash
+# 先按目标机 CUDA 版本安装 PyTorch / torchvision（也可直接 pip install -r requirements.txt）
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-pip install numpy pandas matplotlib pillow tqdm scikit-learn
-# 导出与部署
-pip install onnx                       # ONNX 导出
+pip install -r requirements.txt        # numpy / scipy / scikit-learn / pandas / matplotlib / pillow / tqdm / onnx
 ```
+
+### 单元测试与代码静态检查
+
+```bash
+python -m unittest discover -s tests -v
+# 可选：pyflakes 静态检查（patent/ 目录不在代码检查范围内）
+# pip install pyflakes && pyflakes $(git ls-files '*.py' ':!:patent') tests/*.py
+```
+
+`tests/` 覆盖子孔径几何一致性、tilt 标签剔除、损失跨设备计算、安全检查保护、`weights_only` 权重加载与参数覆盖、
+回放消融步数一致性、合成替身元数据恢复，以及 C++ TensorRT sidecar 预处理与 Python 对拍（用最小桩引擎离线编译测试，无需真实 TensorRT）。
 
 部署端另需：CUDA 11.8、TensorRT 8.6.1（不支持 TensorRT 10.x API）、CMake ≥ 3.20（Quadro RTX 4000 Turing，SM 75）。
 构建 engine **不需要** `tensorrt` / `cuda-python` / `onnxruntime` 这几个 Python 包，
@@ -184,7 +194,7 @@ PSF 对 [B,2,256,256]
 | 环节 | 参数 | 默认 |
 |---|---|---|
 | 训练 / 测试 | `--img_scale`（`x = raw / img_scale`） | `255` |
-| 部署 | `deploy/tensorrt_infer.cpp` 的 `NORMALIZE_DIVISOR` | `255` |
+| 部署 | `<engine>.config.json` 的 `preprocess.divisor`（C++ 自动读取，缺省 255） | `255` |
 
 8-bit 相机读数两者都填 255（值域落到 `[0,1]`）；16-bit 相机两者都填 65535。
 仿真数据峰值归一化到 1.0，值域同在 `[0,1]`，因此仿真与实测可以混用训练。
@@ -200,7 +210,7 @@ PSF 对 [B,2,256,256]
 | 环节 | 参数 | 默认 |
 |---|---|---|
 | 训练 / 测试 | `--no_center` / `--center_thr` | 开启 / `0.05` |
-| 部署 | `NORMALIZE_CENTER` / `CENTER_THR_RATIO` | `true` / `0.05` |
+| 部署 | `<engine>.config.json` 的 `center` / `center_thr`（C++ 自动读取） | `true` / `0.05` |
 
 流程：阈值化强度加权质心（阈值 `= center_thr × max`）→ 整幅图亚像素双线性平移到
 `((W-1)/2, (H-1)/2)`（与 `grid_sample(align_corners=True)` 的坐标 0 同一像素）→
@@ -235,13 +245,14 @@ engine 约定（`tensorrt_infer.cpp` 与 `build_engine.py` 共用，详见 [`dep
 | input | NCHW `[1, 2, 256, 256]` float32 | `[1, 1, 256, 256]` float32 |
 | output | `[1, 296]` float32，展平顺序 `[x0,y0,x1,y1,...]` | `[1, 1, 256, 256]` float32 |
 | batch | 固定 1（拒绝动态 shape） | 固定 1（拒绝动态 shape） |
-| C++ 预处理 | `x = raw / 255` + 两通道各自质心归中 | `x = raw / img_scale` + `[0,1]` 裁剪，**不做质心归中** |
+| C++ 预处理 | `x = raw / divisor`（自动读 sidecar）+ 两通道各自质心归中 | `x = raw / img_scale` + `[0,1]` 裁剪，**不做质心归中** |
 | 目标显卡 | Quadro RTX 4000 Turing（sm_75），CUDA 11.8、TensorRT 8.6.1 | 同左 |
 
 导出图已验证：binding 名正确、**无 `If` / `Loop` / `Scan` 控制流算子**，
 网络内无 `Log`/`Sqrt`/`Div` 预处理算子（`shack` 中 `F.interpolate` 含 1 个静态 `Shape` 节点，TRT 构建时常量折叠）。
 `build_engine.py` 会自动传 `dynamo=False` 使用 TorchScript 静态导出以兼容无 `onnxscript` 的环境，并在 engine 旁生成
-`<stem>.config.json` 记录预处理约定。
+`<stem>.config.json` 记录预处理约定。C++ `Model_Init` 会自动读取该 sidecar 的预处理参数（无需改常量重编译）。
+C++ 部署仅支持 `hartmann`（斜率）与 `shack`（图像复原）两类模型，`zernike` 系数回归模型会被 `build_engine.py` 明确拒绝。
 
 ---
 
@@ -305,7 +316,7 @@ real_capture/
    - 若你的 `ZerCof` 单位是 **波长 λ** → `--z_unit wave`（默认）；
    - 若单位是 **弧度 rad**（相位）→ `--z_unit rad`（内部自动除以 `2π`）；
    - 若单位是 **微米 μm** → `--z_unit wave --z_scale <1/工作波长μm>`（先转成 waves，或由 `z_scale` 一次乘到位）。
-3. **Tip/Tilt 与归中**：输入默认开启与部署端 C++ 完全一致的 `center_psf` 质心归中（`--img_scale` 8-bit 为 255、16-bit 为 65535，必须与部署 `NORMALIZE_DIVISOR` 相同）。归中会抹掉整体 tilt，因此标签默认也**剔除 tip/tilt**（`exclude_tilt=True`）；若你的系统没有归中且单独闭环了 tilt，可配合 `--no_center --include_tilt`（须与部署端预处理严格一致）。
+3. **Tip/Tilt 与归中**：输入默认开启与部署端 C++ 完全一致的 `center_psf` 质心归中（`--img_scale` 8-bit 为 255、16-bit 为 65535，必须与部署 sidecar 的 `divisor` 相同，C++ 会自动读取）。归中会抹掉整体 tilt，因此标签默认也**剔除 tip/tilt**（`exclude_tilt=True`）；若你的系统没有归中且单独闭环了 tilt，可配合 `--no_center --include_tilt`（须与部署端预处理严格一致）。
 4. **域随机化要匹配真实设备特性**：预训练仿真的 `defocus`（离焦相位项幅值，rad）、`wavefront_rms_waves`（入射湍流强度 λ）、`stroke_total_rms` / `stroke_per_mode`（DM 行程限幅，λ）、`dm_gain_min/max`、`dm_crosstalk` 等可通过 `--ao_set key=value` 覆盖。如果你的 DM 可控模态不是 `n=2..6`，用 `--ao_set dm_n_min=... --ao_set dm_n_max=...` 改成实际可控阶数。
 
 ### 4. 使用方法与命令

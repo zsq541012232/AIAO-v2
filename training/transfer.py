@@ -7,17 +7,17 @@
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import time
 from dataclasses import asdict
 from types import SimpleNamespace
 
-import numpy as np
 import torch
 from torch.utils.data import DataLoader
-from tqdm import tqdm
 
-from common import load_checkpoint, seed_everything
+from common import explicit_cli, load_checkpoint, seed_everything
 from datasets.ao_loop import (AOLoopSimulator, export_synthetic_real_zernike_dataset)
 from datasets.hartmann import find_labeled_hartmann_indices
 from models import HartmannFFNet, WeightedSlopeLoss
@@ -166,11 +166,12 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
         rep_pool = hyper.get("replay_pool_size", args.replay_pool_size)
         Xrp, Yrp, _, reg_rp = sim.generate_dataset(
             int(rep_pool), seed=args.seed + 555 + (0 if name == "transfer_ft" else 1000))
-        bs_s = max(1, int(round(bs * r)))
+        # 保证 1 <= bs_s < bs，拼接后单步总批大小恒等于 bs（仿真与真实样本均非空）
+        bs_s = min(bs - 1, max(1, int(round(bs * r)))) if bs > 1 else 1
         replay_loader = make_sim_loader(
             Xrp, Yrp, reg_rp, bs_s, args.num_workers, args.seed + 88, shuffle=True,
             hard_regime_boost=hyper.get("hard_regime_boost", 0.0))
-        bs_r = max(1, bs - bs_s)
+        bs_r = bs - bs_s if bs > 1 else bs
     else:
         bs_r = bs
 
@@ -182,6 +183,8 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
     lr = float(hyper.get("lr", args.lr))
     freeze_ep = int(hyper.get("freeze_epochs", 0))
     select_metric = hyper.get("select_metric", args.select_metric) or "score"
+    # 固定每个 epoch 的优化步数与回放比例 r 无关（与 r=0 基线一致，便于公平消融）
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / max(int(bs), 1)))
     ckpt_path = os.path.join(args.out_root, "weights", f"hartmann_{name}_best.pth")
     tracker = CheckpointTracker(
         ckpt_path, os.path.join(args.out_root, "logs", f"{name}_history.csv"),
@@ -191,7 +194,7 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
 
     def make_opt(rem_epochs):
         params = [p for p in model.parameters() if p.requires_grad]
-        return make_adamw_onecycle(params, lr, 1e-2, max(len(train_loader), 1), rem_epochs,
+        return make_adamw_onecycle(params, lr, 1e-2, steps_per_epoch, rem_epochs,
                                    pct_start=0.15)
 
     optimizer, scheduler = make_opt(epochs)
@@ -212,7 +215,6 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
         tot, nb = 0.0, 0
         real_it = _infinite(train_loader)
         sim_it = _infinite(replay_loader) if replay_loader is not None else None
-        steps_per_epoch = max(len(train_loader), 1)
 
         for _step in range(steps_per_epoch):
             xr, yr = next(real_it)
@@ -227,6 +229,10 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
             loss = criterion(model(xb), yb)
             if l2sp_reg is not None:
                 loss = loss + l2sp_w * l2sp_reg.penalty(model)
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"[{name}] Epoch {ep+1} step {_step+1} 训练 loss 非有限值: {float(loss.item())}"
+                    "（请降低 --lr 或检查标签单位与 --img_scale/--z_scale 设置）")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -251,6 +257,8 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
         row["score"] = float(row["val_rel"] + row.get("sim_val_worst_rel", 0.0))
         if select_metric not in row:
             raise KeyError(f"--select_metric '{select_metric}' 不在指标中，可选: {sorted(row.keys())}")
+        if not math.isfinite(float(row[select_metric])):
+            raise RuntimeError(f"[{name}] Epoch {ep+1} 选优指标 {select_metric}={row[select_metric]} 非有限值")
 
         meta = dict(stage=name, ao_config=asdict(sim.cfg), sim_replay_ratio=r, l2sp=l2sp_w,
                     freeze_epochs=freeze_ep, real_label_mode=args.real_label_mode,
@@ -271,6 +279,38 @@ def run_finetune_one(name, init_ckpt, args, device, sim, real_bundle, base_mcfg,
 # ===========================================================================
 # AO 迁移主流程
 # ===========================================================================
+def load_synthetic_export_info(data_dir):
+    """读取合成替身目录的 export_info.json；缺失时根据文件位深与 ZerCof 长度推断兼容参数。"""
+    meta_path = os.path.join(data_dir, "export_info.json")
+    if os.path.isfile(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            return json.load(f), True
+    # 兼容没有 export_info.json 的旧导出目录：从图像模式判断 8-bit / 16-bit
+    bit_depth = 8
+    imgs = sorted(fn for fn in os.listdir(data_dir) if fn.startswith("IFimg"))
+    if imgs:
+        from PIL import Image
+        with Image.open(os.path.join(data_dir, imgs[0])) as im:
+            if im.mode in ("I;16", "I;16B", "I;16L", "I"):
+                bit_depth = 16
+    return dict(
+        data_dir=os.path.abspath(data_dir), img_scale=65535.0 if bit_depth == 16 else 255.0,
+        z_unit="wave", z_piston="without", bit_depth=bit_depth,
+    ), False
+
+
+def apply_synthetic_export_info(args, info, respect_cli=True):
+    """把导出替身数据的缩放/单位/piston 参数写回 args（respect_cli=True 时显式 CLI 优先）。"""
+    if "img_scale" in info and (not respect_cli or not explicit_cli("--img_scale")):
+        args.img_scale = float(info["img_scale"])
+    if "z_unit" in info and (not respect_cli or not explicit_cli("--z_unit")):
+        args.z_unit = str(info["z_unit"])
+    if "z_piston" in info and (not respect_cli or not explicit_cli("--z_piston")):
+        args.z_piston = str(info["z_piston"])
+    if not respect_cli or not explicit_cli("--z_scale"):
+        args.z_scale = 1.0
+
+
 def run_ao_transfer(args):
     pre_ckpt = args.pretrain_weights
     if not pre_ckpt or not os.path.isfile(pre_ckpt):
@@ -323,12 +363,18 @@ def run_ao_transfer(args):
                 data_dir, n=args.demo_real_n, seed=args.seed + 4321)
             print(f">>> 未提供 --data_dir：已生成合成「真实采集」替身: {data_dir}")
         else:
-            print(f">>> 复用已生成的合成真实替身目录: {data_dir}")
+            demo_info, _ = load_synthetic_export_info(data_dir)
+            print(f">>> 复用已生成的合成真实替身目录: {data_dir}（img_scale={demo_info.get('img_scale')}）")
         args.data_dir = data_dir
-        args.img_scale = 255.0
-        args.z_unit = "wave"
-        args.z_piston = "without"
-        args.z_scale = 1.0
+        apply_synthetic_export_info(args, demo_info, respect_cli=False)
+    elif os.path.isdir(data_dir) and (
+            os.path.isfile(os.path.join(data_dir, "export_info.json"))
+            or find_labeled_hartmann_indices(data_dir)):
+        # 用户显式指定了合成导出目录时，同样自动匹配其位深与标签口径，并在报告中如实标注来源
+        if os.path.isfile(os.path.join(data_dir, "export_info.json")):
+            demo_info, _ = load_synthetic_export_info(data_dir)
+            real_source = "synthetic_stand_in"
+            apply_synthetic_export_info(args, demo_info, respect_cli=True)
 
     train_ds, val_ds, test_ds = load_real_datasets(args, basis)
     print(f">>> 真实样本切分 train/val/test = {len(train_ds)}/{len(val_ds)}/{len(test_ds)}")
@@ -412,7 +458,8 @@ def run_plain_transfer(args):
     defaults = dict(
         task=args.task, data="sim", model=None, loss=None, base_ch=None, base_channels=64,
         resnet_weight="./weights/resnet34-333f7ec4.pth", init_weights=None,
-        num_subap=mcfg_ck.get("num_subap", 148), cell_px=16, outer_radius=0.90, dim=128,
+        num_subap=mcfg_ck.get("num_subap", 148), cell_px=16,
+        outer_radius=mcfg_ck.get("outer_radius", 0.90), dim=128,
         depth=6, heads=4, no_cell_mask=False, w_pixel=1.0, w_half=0.5, w_flux=0.5,
         w_centroid=0.2, missing_boost=1.0, n_train=1000, n_val=120, n_test=120,
         image_size=256, sim_set=[], img_scale=None, no_center=False, center_thr=0.05,

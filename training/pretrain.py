@@ -366,6 +366,8 @@ def run_supervised_training(args, mode="pretrain", l2sp_reg=None, l2sp_weight=0.
         row.update({f"val_{k}": v for k, v in res.items()})
         if select_metric not in res:
             raise KeyError(f"验证指标中没有 '{select_metric}'，可选: {sorted(res)}")
+        if not np.isfinite(res[select_metric]):
+            raise RuntimeError(f"Epoch {ep+1} 验证选优指标 {select_metric}={res[select_metric]} 非有限值")
         msg = " ".join(f"{k}={v:.4f}" for k, v in list(res.items())[:8])
         tracker.record(row, res[select_metric], net, ckpt_meta,
                        epoch_note=f"Epoch {ep+1}: {msg}  [{time.time()-t0:.1f}s]")
@@ -480,6 +482,9 @@ def run_ao_pretrain(args, device=None):
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad(set_to_none=True)
             loss = criterion(model(xb), yb)
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"AO 预训练 Epoch {ep+1} 训练 loss 非有限值: {float(loss.item())}（请降低 --lr 或检查仿真配置）")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -494,6 +499,8 @@ def run_ao_pretrain(args, device=None):
         row.update({f"val_{k}": v for k, v in res.items()})
         if args.select_metric not in res:
             raise KeyError(f"--select_metric '{args.select_metric}' 不在验证指标中，可选 {sorted(res.keys())}")
+        if not np.isfinite(res[args.select_metric]):
+            raise RuntimeError(f"AO 预训练 Epoch {ep+1} 选优指标 {args.select_metric}={res[args.select_metric]} 非有限值")
         tracker.record(
             row, res[args.select_metric], model, meta,
             epoch_note=(f"Epoch {ep+1:2d}: val_loss={res['loss']:.3f} val_rel={res['rel']:.4f} "

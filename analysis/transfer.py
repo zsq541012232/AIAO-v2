@@ -55,6 +55,9 @@ def add_transfer_analysis_args(p):
     p.add_argument("--out_root", type=str, default=None, help="输出目录（默认与报告同目录）")
     p.add_argument("--data_dir", type=str, default=None,
                    help="覆盖真实数据目录（默认用报告里记录的数据目录）")
+    p.add_argument("--allow_synthetic_fallback", action="store_true",
+                   help="原真实数据目录缺失时，显式允许回退到报告目录下的 synthetic_real_data 合成替身"
+                        "（会在重评估报告中改写 real_source 标注并同步替身标签口径）")
     p.add_argument("--device", type=str, default="auto", help="auto / cpu / cuda:0 等")
     p.add_argument("--models", type=str, default=None,
                    help="只评估指定模型（逗号分隔，如 pretrain,transfer_ft），默认全部")
@@ -157,14 +160,30 @@ def run_transfer_analysis(cli):
             setattr(args, k, v)
     args.out_root = out_root
 
-    # 真实数据目录不存在时，若报告目录下有合成替身则回退
+    # 真实数据目录不存在时默认报错退出；只有显式加 --allow_synthetic_fallback 才回退合成替身
+    original_data_dir = args.data_dir
+    used_fallback = False
     if not args.data_dir or not os.path.isdir(args.data_dir):
         cand = os.path.join(report_dir, "synthetic_real_data")
-        if os.path.isdir(cand):
-            print(f">>> 报告中的真实数据目录不可用，回退到 {cand}")
+        from datasets.hartmann import find_labeled_hartmann_indices
+        if cli.allow_synthetic_fallback and os.path.isdir(cand) and find_labeled_hartmann_indices(cand):
+            print(f">>> 警告：原真实数据目录不可用，按显式 --allow_synthetic_fallback 回退到合成替身: {cand}")
             args.data_dir = cand
+            used_fallback = True
+            from training.transfer import apply_synthetic_export_info, load_synthetic_export_info
+            info, _ = load_synthetic_export_info(cand)
+            apply_synthetic_export_info(args, info, respect_cli=True)
         else:
-            raise SystemExit(f"真实数据目录不存在: {args.data_dir}，请用 --data_dir 指定")
+            raise SystemExit(
+                f"真实数据目录不存在: {args.data_dir}。请用 --data_dir 指定有效真实数据目录；"
+                "如确实要用合成替身数据重评估，请显式添加 --allow_synthetic_fallback")
+
+    # checkpoint 里保存的 val_dir/test_dir 若已失效（如换机器），回退为从 data_dir 自动切分
+    for attr in ("val_dir", "test_dir"):
+        v = getattr(args, attr, None)
+        if v and not os.path.isdir(v):
+            print(f">>> 警告：训练记录的 {attr}={v} 已不存在，改为从 data_dir 重新切分")
+            setattr(args, attr, None)
 
     # 3) 重建仿真环境与固定测试池（与训练时相同种子）
     ao_cfg = AOClosedLoopConfig(**(rep.get("ao_config") or {}))
@@ -204,6 +223,10 @@ def run_transfer_analysis(cli):
 
     # 6) 评估 + 出图 + 报告
     context = dict(ctx)
+    if used_fallback:
+        context["real_source"] = "synthetic_stand_in"
+        context["original_data_dir"] = original_data_dir
+        context["fallback_note"] = "原真实数据目录不可用，经 --allow_synthetic_fallback 显式使用合成替身重评估"
     context["data_dir"] = args.data_dir
     context["z_unit"], context["z_scale"], context["z_piston"] = args.z_unit, args.z_scale, args.z_piston
     context["include_tilt"] = bool(args.include_tilt)
@@ -218,6 +241,14 @@ def run_transfer_analysis(cli):
         cached_rollouts=cached_rollouts, cached_guard_rollout=cached_guard,
         guard_config=rep.get("guard_config") if cli.skip_rollout else None,
     )
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="对已训练的 AO 迁移模型重新评估、重新出图（无需重新训练）")
+    add_transfer_analysis_args(p)
+    args = p.parse_args(argv)
+    return run_transfer_analysis(args)
 
 
 if __name__ == "__main__":

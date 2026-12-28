@@ -34,7 +34,8 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from models.hartmann_geometry import (build_subap_pixel_layout,
-                                      cell_centroids_np, extract_cells_np)
+                                      cell_centroids_np, extract_cells_np,
+                                      resolve_outer_radius)
 from .shack_sim import ShackSimConfig, get_optics, simulate_sample, summarize_stats
 
 IMG_EXTS = (".bmp", ".png", ".tif", ".tiff", ".jpg", ".jpeg")
@@ -270,7 +271,7 @@ class ShackPairedRealDataset(Dataset):
         self.image_size = image_size
         self.cell_px = int(cell_px)
         self.num_subap = int(num_subap)
-        self.outer_radius = float(outer_radius)
+        self.outer_radius = float(resolve_outer_radius(num_subap, outer_radius))
         self.missing_thresh = float(missing_thresh)
         self.spot_fwhm_px = float(spot_fwhm_px)
         self.sigma_blur_px = float(sigma_blur_px)
@@ -381,7 +382,7 @@ def calibrate_real_shack(data_dir, full_well=None, cell_px=16, num_subap=148,
         "image_size": int(layout["image_size"]),
         "cell_px": int(cell_px),
         "num_subap": int(layout["num_subap"]),
-        "outer_radius": float(outer_radius),
+        "outer_radius": float(layout["outer_radius"]),
     }
     if fwhm_est is not None and fwhm_est >= 1.0:
         # ShackSimConfig.spot_fwhm_px 决定 FFT 网格 M = round(cell_px*spot_fwhm_px)，

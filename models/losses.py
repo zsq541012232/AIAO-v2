@@ -81,8 +81,11 @@ class WeightedSlopeLoss(nn.Module):
     def forward(self, pred, target, sample_weight=None):
         per = slope_loss_per_sample(pred, target, self.num_subap, self.cos_w, self.rel_w)
         if self.modal_w != 0.0 and self.recon_matrix.numel() > 0:
-            uh = pred @ self.recon_matrix.t()
-            ut = target @ self.recon_matrix.t()
+            # recon_matrix 是 buffer：始终按 pred 的设备与精度取值，兼容 criterion 未 .to(device)
+            # 或 criterion 在 GPU 而评估张量在 CPU 的跨设备调用
+            R = self.recon_matrix.to(device=pred.device, dtype=pred.dtype)
+            uh = pred @ R.t()
+            ut = target @ R.t()
             mse_u = ((uh - ut) ** 2).mean(dim=-1)
             ref_u2 = (ut ** 2).mean(dim=-1)
             per_modal = mse_u / (ref_u2 + 1e-4)

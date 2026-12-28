@@ -32,7 +32,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -595,10 +595,15 @@ def export_synthetic_real_zernike_dataset(out_dir, n=200, seed=1234, cfg_overrid
       - 标签只写 `ZerCof{idx}.txt`（泽尼克系数），**不写 HSSlop 斜率**；
       - 成像域参数与默认训练仿真有意拉开差距：离焦量偏移 12%、更大高斯模糊（相机 PSF）、
         更强读出噪声、背景杂光与非零 NCPA、归中残余偏移；
-      - 图像按 `bit_depth`（8 → 0..255，16 → 0..65535）量化存为 PNG，对应 `img_scale=255/65535`。
+      - 图像按 `bit_depth`（8 → 0..255，16 → 0..65535）量化存为 PNG，对应缩放除数
+        `img_scale=255`（8-bit）或 `img_scale=65535`（16-bit）。
+
+    同时把完整导出参数写入 `<out_dir>/export_info.json`，供迁移微调复用目录时恢复一致的
+    `img_scale`、`z_unit`、`z_piston` 口径。重新导出会清理目录内旧的 IFimg/DFimg/ZerCof 文件，
+    避免旧样本残留混入索引扫描。
 
     Returns:
-        dict: 含 data_dir、样本数、建议 img_scale、单位与 piston 配置信息
+        dict: 含 data_dir、样本数、缩放除数 img_scale、单位与 piston 配置信息
     """
     overrides = {
         "noise_std": 0.010,
@@ -634,6 +639,12 @@ def export_synthetic_real_zernike_dataset(out_dir, n=200, seed=1234, cfg_overrid
     if unit_factor is None:
         raise ValueError("z_unit 仅支持 'wave' 或 'rad'")
 
+    # 清理旧的同名前缀文件，防止减小 n 重导出时残留旧索引样本
+    import glob as _glob
+    for pat in ("IFimg*.png", "DFimg*.png", "IFimg*.jpg", "DFimg*.jpg", "ZerCof*.txt"):
+        for old_p in _glob.glob(os.path.join(out_dir, pat)):
+            os.remove(old_p)
+
     # 文件里保存：默认去掉 piston（35 个非 piston 系数，与仓库 zernike 数据集一致）
     non_piston_idx = np.flatnonzero(sim.mode_n != 0)
     for i in range(n):
@@ -653,7 +664,7 @@ def export_synthetic_real_zernike_dataset(out_dir, n=200, seed=1234, cfg_overrid
         with open(os.path.join(out_dir, f"ZerCof{i}.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(f"{v:.8f}" for v in vals) + "\n")
 
-    return dict(
+    info = dict(
         data_dir=os.path.abspath(out_dir), num_samples=int(n),
         image_size=int(base_cfg.image_size), img_scale=scale,
         z_piston="with" if z_with_piston else "without",
@@ -661,3 +672,7 @@ def export_synthetic_real_zernike_dataset(out_dir, n=200, seed=1234, cfg_overrid
         num_zernike_values=int(len(vals)), n_max=sim.cfg.n_max, K=sim.K,
         note="合成「真实设备」替身数据：仅静态畸变 + ZerCof 标签 + 成像域差，用于端到端验证迁移模块。",
     )
+    import json as _json
+    with open(os.path.join(out_dir, "export_info.json"), "w", encoding="utf-8") as f:
+        _json.dump(info, f, indent=2, ensure_ascii=False)
+    return info

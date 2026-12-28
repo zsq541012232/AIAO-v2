@@ -1,0 +1,15 @@
+# 核心训练/评估依赖
+# 注意：PyTorch 与 torchvision 建议按目标机 CUDA 版本单独安装，例如：
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+torch>=2.0
+torchvision>=0.15
+numpy>=1.23
+scipy>=1.9
+scikit-learn>=1.2
+pandas>=1.5
+matplotlib>=3.6
+pillow>=9.4
+tqdm>=4.64
+
+# TensorRT 部署导出（deploy/build_engine.py 导出 ONNX / 读取 ONNX 形状时需要）
+onnx>=1.13

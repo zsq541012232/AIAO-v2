@@ -11,11 +11,12 @@ class CBAM(nn.Module):
 
     def __init__(self, gate_channels, reduction_ratio=16):
         super().__init__()
+        hidden = max(1, gate_channels // reduction_ratio)
         self.ca = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(gate_channels, gate_channels // reduction_ratio, 1, bias=False),
+            nn.Conv2d(gate_channels, hidden, 1, bias=False),
             nn.ReLU(),
-            nn.Conv2d(gate_channels // reduction_ratio, gate_channels, 1, bias=False),
+            nn.Conv2d(hidden, gate_channels, 1, bias=False),
             nn.Sigmoid(),
         )
         self.sa = nn.Sequential(

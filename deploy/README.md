@@ -1,6 +1,6 @@
 # deploy —— TensorRT 推理（C++ / DLL）
 
-支持两类模型的 ONNX → TensorRT engine → C++ 推理：
+支持两类模型的 ONNX → TensorRT engine → C++ 推理（**不支持 zernike 系数回归模型**：其训练含 `log1p` 预处理且输出不是子孔径斜率，`build_engine.py` 会直接拒绝导出）：
 
 | 模型类型 | 任务 | `Model_GetModelKind` | engine 输入 (`input`) | engine 输出 (`output`) |
 |---|---|---|---|---|
@@ -98,10 +98,13 @@ trtexec --onnx=weights/shack.onnx --saveEngine=weights/shack.engine \
 ```
 
 - `cpp_model_kind` 与 C 接口 `Model_GetModelKind` 一致（`0` = 斜率，`1` = Shack 图像）。
-- 斜率模型的 `preprocess` 记录训练侧的 `divisor` / `center` / `center_thr`。**注意**：C++ 斜率预处理常量写在
-  `tensorrt_infer.cpp` 顶部的 `NORMALIZE_DIVISOR` / `NORMALIZE_CENTER` / `CENTER_THR_RATIO`（默认 `255` / `true` / `0.05`），
-  若训练时改过 `--img_scale`、`--no_center`、`--center_thr`，需同步修改这三个 C++ 常量并重新编译。
-  Shack 图像模型不受这三个常量影响（始终不做质心归中）。
+- C++ 端 `Model_Init` / `loadEngine` **会自动读取同目录的 `<engine>.config.json`**（纯 STL 自包含解析，无需第三方 JSON 库）：
+  - 斜率模型读取 `preprocess.divisor` / `center` / `center_thr`，训练改过 `--img_scale`、`--no_center`、`--center_thr` 时
+    **无需再改 C++ 常量或重新编译**；临时覆盖可在 C 接口调 `Model_InferEx(..., img_scale)`（传 `>0` 的值）。
+  - Shack 图像模型读取 `u8_scale` / `u16_scale`（`img_scale<=0` 时生效），始终不做质心归中。
+  - 若 sidecar 文件缺失，回退到 `tensorrt_infer.cpp` 默认常量（`255 / true / 0.05`）。
+  - 若 sidecar 的 `model_name` / `preprocess.kind` / `cpp_model_kind` 与 engine 张量形状类型冲突（例如误配了 zernike 的 sidecar），
+    `loadEngine` 会拒绝加载并打印原因。
 
 ## 2. 编译 C++ 推理库
 
@@ -172,7 +175,7 @@ build/bin/shack_tst.exe weights/shack.engine D:/data/frame_0001.raw 4095 50
 `img_scale` 参数：
 
 - `img_scale > 0`：按 `x = raw / img_scale` 归一化并裁剪到 `[0, 1]`；
-- `img_scale <= 0`（自动）：8-bit 输入取 `255.0`，16-bit 输入取 `65535.0`。
+- `img_scale <= 0`（自动）：取 sidecar 的 `u8_scale` / `u16_scale`（缺省 `255.0` / `65535.0`）。
   若 PGM 的 `maxval` 与默认值不同（如 16-bit PGM `maxval=4095`），程序会打印提示，需自行决定是否显式传 `4095`。
 
 退出码：`0` 正常；`1` 文件打不开 / 格式或尺寸不符；`2` engine 不是 Shack 图像模型或输入输出形状不符；
@@ -188,7 +191,8 @@ build/bin/shack_tst.exe weights/shack.engine D:/data/frame_0001.raw 4095 50
 | `Model_GetInputInfo(handle, &C, &H, &W)` | 返回输入元素总数 `C*H*W`（斜率 `C=2`，Shack `C=1`），失败 `-1` |
 | `Model_GetOutputSize(handle)` | 返回输出 float 元素总数（斜率为 `L`（如 296），Shack 图像为 `H*W`），失败 `-1` |
 | `Model_GetModelKind(handle)` | 返回模型类型：`0` = 斜率（`kSlopes`），`1` = Shack 图像（`kShackImage`），失败 `-1` |
-| `Model_Infer(handle, img_if, img_podf, out, out_max_len)` | **仅斜率模型**：两幅 8-bit PSF → 斜率数组，成功返回 `L` |
+| `Model_Infer(handle, img_if, img_podf, out, out_max_len)` | **仅斜率模型**：两幅 8-bit PSF → 斜率数组（用 sidecar 的 `divisor`），成功返回 `L` |
+| `Model_InferEx(handle, img_if, img_podf, out, out_max_len, img_scale)` | **仅斜率模型**：同 `Model_Infer`，但 `img_scale > 0` 时运行时覆盖除数（`<=0` 仍用 sidecar） |
 | `Model_InferShackU8(handle, img, out_img, out_max_len, img_scale)` | **仅 Shack 图像模型**：`H*W` 个 `uint8` → `H*W` 个 `float`，成功返回 `H*W` |
 | `Model_InferShackU16(handle, img, out_img, out_max_len, img_scale)` | **仅 Shack 图像模型**：`H*W` 个 `uint16` → `H*W` 个 `float`，成功返回 `H*W` |
 | `Model_Release(handle)` | 释放全部 CPU / GPU / TensorRT 资源（传 `NULL` 安全） |
@@ -208,7 +212,7 @@ build/bin/shack_tst.exe weights/shack.engine D:/data/frame_0001.raw 4095 50
 | 项 | 斜率模型 `Model_Infer`（kind=0） | Shack 图像模型 `Model_InferShackU8/U16`（kind=1） |
 |---|---|---|
 | 输入指针 | 两个 `unsigned char*`（在焦 / 离焦，各 `H*W`） | 一个 `unsigned char*` 或 `unsigned short*`（`H*W`） |
-| 缩放 | `raw / 255`（由 `NORMALIZE_DIVISOR` 决定） | `raw / img_scale`；`img_scale <= 0` 时默认 `255.0`（U8）或 `65535.0`（U16） |
+| 缩放 | `raw / divisor`（默认自动读 sidecar `preprocess.divisor`，缺省 255） | `raw / img_scale`；`img_scale <= 0` 时用 sidecar `u8_scale`/`u16_scale`（缺省 255/65535） |
 | 裁剪 `[0,1]` | 不归一化外裁剪（仅缩放） | C 接口默认裁剪到 `[0,1]`；C++ `TensorRTInfer::inferImage(16)` 可用 `clip01=false` 关闭 |
 | 质心归中 | **两通道各自独立归中**（阈值 `0.05*max` 强度加权质心 → 双线性亚像素平移到图中心，越界填 0） | **绝不做质心归中！** 微透镜晶格位置固定，每个格子对应固定子孔径，整幅平移会造成子孔径错配 |
 | 输出顺序 | `[x0, y0, x1, y1, ...]`，与 `build_circular_subap_coords(148)` 一致 | 与原图**逐像素对应**的 `H*W` 行优先 `float`（值域通常在 `[0,1]`），光瞳外及物理无效格在 `use_cell_mask=True` 的模型中严格为 `0` |

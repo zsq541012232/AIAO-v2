@@ -64,8 +64,9 @@ def parse_args():
                    help="PyTorch 权重 .pth；给出时用 torch.onnx.export 导出 ONNX，"
                         "并作为 --verify 的参考")
     p.add_argument("--model", type=str, default="auto",
-                   choices=["auto", "hartmann", "shack", "zernike_unet", "zernike_resnet"],
-                   help="模型类型；默认 auto 从 checkpoint 的 model_name / model_config / args 识别")
+                   choices=["auto", "hartmann", "shack"],
+                   help="模型类型（C++ 部署仅支持 hartmann 斜率与 shack 图像复原，不支持 zernike 系数回归）；"
+                        "默认 auto 从 checkpoint 的 model_name / model_config / args 识别")
     p.add_argument("--onnx", type=str, default=None,
                    help="ONNX 路径：给出 --weights 时为导出目标（默认 <out 去扩展名>.onnx），"
                         "否则为已有 ONNX")
@@ -78,7 +79,7 @@ def parse_args():
                         "（hartmann 1,2,256,256；shack 1,1,256,256）")
     p.add_argument("--base_ch", type=int, default=None,
                    help="卷积基础通道（不给时从 checkpoint 读取，hartmann 默认 24，shack 默认 32）")
-    p.add_argument("--base_channels", type=int, default=None, help="ZernikeUNet 基础通道")
+    p.add_argument("--base_channels", type=int, default=None, help="仅历史兼容保留（zernike 不支持导出到 C++）")
     p.add_argument("--opset", type=int, default=17, help="ONNX opset 版本")
     p.add_argument("--trtexec", type=str, default=None,
                    help="trtexec 可执行文件路径（默认按 TRTEXEC / PATH / TENSORRT_ROOT 查找）")
@@ -164,7 +165,7 @@ def _resolve_model_name(args, ck):
             return "shack"
         if t == "hartmann":
             return "hartmann"
-        if t == "zernike":
+        if t == "zernike" or sa.get("model", "").startswith("zernike"):
             return sa.get("model") or "zernike_unet"
         if sa.get("model"):
             return sa["model"]
@@ -178,8 +179,15 @@ def resolve_paths_and_shape(args):
     ck = None
     if args.weights and os.path.exists(args.weights):
         import torch
-        ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+        ck = torch.load(args.weights, map_location="cpu", weights_only=True)
     model_name = _resolve_model_name(args, ck)
+    if str(model_name).startswith("zernike"):
+        raise SystemExit(
+            f"!!! C++ 部署封装不支持 zernike 系数回归模型（识别为 {model_name}）：其训练预处理含 log1p 且输出为 "
+            "Zernike 系数而非子孔径斜率。C++ ModelKind 仅支持 hartmann（斜率）与 shack（图像复原）；"
+            "如需部署 zernike 请在 Python 侧自行封装推理前处理。")
+    if model_name not in ("hartmann", "shack"):
+        raise SystemExit(f"!!! 无法识别的部署模型类型 {model_name}，仅支持 hartmann / shack")
     args._model_name = model_name
     default_stem = model_name
     if args.out is None:
@@ -209,12 +217,8 @@ def resolve_paths_and_shape(args):
             if model_name == "shack":
                 hw = int(mcfg.get("image_size") or sa.get("image_size") or 256)
                 args.input_shape = f"1,{int(mcfg.get('in_channels', 1))},{hw},{hw}"
-            elif model_name == "hartmann":
-                hw = int(sa.get("image_size") or 256)
-                ic = mcfg.get("in_channels") or len(str(sa.get("prefixes", "IFimg,DFimg")).split(","))
-                args.input_shape = f"1,{ic},{hw},{hw}"
             else:
-                hw = int(sa.get("image_size") or 224)
+                hw = int(sa.get("image_size") or 256)
                 ic = mcfg.get("in_channels") or len(str(sa.get("prefixes", "IFimg,DFimg")).split(","))
                 args.input_shape = f"1,{ic},{hw},{hw}"
     print(f">>> 模型: {model_name}  input_shape: {args.input_shape}  out: {args.out}")
@@ -227,7 +231,7 @@ def load_model(args):
     from models import build_model
 
     shape = shape_tuple(args.input_shape)
-    ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+    ck = torch.load(args.weights, map_location="cpu", weights_only=True)
     sa = (ck.get("args") or {}) if isinstance(ck, dict) else {}
     mcfg = dict((ck.get("model_config") or {})) if isinstance(ck, dict) else {}
     model_name = getattr(args, "_model_name", None) or _resolve_model_name(args, ck)
@@ -247,14 +251,8 @@ def load_model(args):
         kw = dict(num_subap=int(mcfg.get("num_subap", sa.get("num_subap", 148))),
                   in_channels=int(shape[1]),
                   base_ch=int(args.base_ch or mcfg.get("base_ch") or sa.get("base_ch") or 24))
-    elif model_name == "zernike_resnet":
-        kw = dict(num_outputs=int(mcfg.get("num_outputs", sa.get("num_modes", 35))),
-                  in_channels=int(shape[1]), weight_path=None)
     else:
-        kw = dict(num_outputs=int(mcfg.get("num_outputs", sa.get("num_modes", 35))),
-                  in_channels=int(shape[1]),
-                  base_channels=int(args.base_channels or mcfg.get("base_channels")
-                                    or sa.get("base_channels") or 64))
+        raise ValueError(f"load_model 不支持模型类型 {model_name}（仅支持 hartmann / shack）")
     net = build_model(model_name, **kw)
     sd = ck["state_dict"] if isinstance(ck, dict) and "state_dict" in ck else ck
     net.load_state_dict(sd, strict=True)
@@ -294,31 +292,40 @@ def save_sidecar(args):
     """在 engine 旁写出预处理 / 形状约定 JSON，便于 C++ 与上位机核对参数。"""
     mkwargs = getattr(args, "_model_kwargs", {}) or {}
     is_shack = getattr(args, "_model_name", "hartmann") == "shack"
-    sa = {}
+    sa, meta = {}, {}
     if args.weights and os.path.exists(args.weights):
         import torch
-        ck = torch.load(args.weights, map_location="cpu", weights_only=False)
-        if isinstance(ck, dict) and isinstance(ck.get("args"), dict):
-            sa = ck["args"]
+        ck = torch.load(args.weights, map_location="cpu", weights_only=True)
+        if isinstance(ck, dict):
+            if isinstance(ck.get("args"), dict):
+                sa = ck["args"]
+            if isinstance(ck.get("meta"), dict):
+                meta = ck["meta"]
 
     if is_shack:
         preprocess = {
             "kind": "shack_image",
             "center": False,
-            "note": "固定微透镜晶格，严禁整幅质心归中；x = raw / img_scale，裁剪到 [0,1]",
+            "note": "固定微透镜晶格，严禁整幅质心归中；x = raw / img_scale，裁剪到 [0,1]；C++ 自动读取 u8_scale/u16_scale",
             "u8_scale": 255.0,
             "u16_scale": 65535.0,
             "clip01": True,
         }
     else:
-        iscale = sa.get("img_scale", 255.0)
+        from common import parse_img_scale
+        iscale = meta.get("img_scale", sa.get("img_scale", 255.0))
+        try:
+            iscale_parsed = parse_img_scale(iscale, 255.0)
+        except (TypeError, ValueError):
+            iscale_parsed = 255.0
+        divisor = float(iscale_parsed) if isinstance(iscale_parsed, (int, float)) else 255.0
         preprocess = {
             "kind": "slope_psf",
-            "divisor": (255.0 if not isinstance(iscale, (int, float)) else float(iscale)),
+            "divisor": divisor,
             "img_scale_raw": iscale,
             "center": (False if sa.get("no_center", False) else True),
-            "center_thr": float(sa.get("center_thr", 0.05)),
-            "note": "需与 deploy/tensorrt_infer.cpp 中 NORMALIZE_* 常量一致（仅作用于 8-bit PSF 模型）",
+            "center_thr": float(meta.get("center_thr", sa.get("center_thr", 0.05))),
+            "note": "C++ loadEngine 自动读取 divisor / center / center_thr（仅作用于 kSlopes 模型）",
         }
     sidecar = {
         "model_name": getattr(args, "_model_name", None),

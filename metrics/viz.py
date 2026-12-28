@@ -977,9 +977,9 @@ def plot_slope_scatter_error(pred, target, coords, out_path, mask=None, mask_lab
     for sp in ax3.spines.values():
         sp.set_visible(False)
     ax3.set_title(tr(f"光瞳面内各子孔径平均{vn}矢量误差\n（青色虚线框 = 半数以上帧中缺失）",
-                     f"Mean Vector Error per Cell\n(teal dashed = missing in >50% frames)", zh)
+                     "Mean Vector Error per Cell\n(teal dashed = missing in >50% frames)", zh)
                   if m.any() else
-                  tr(f"光瞳面内各子孔径平均{vn}矢量误差", f"Mean Vector Error per Subaperture", zh),
+                  tr(f"光瞳面内各子孔径平均{vn}矢量误差", "Mean Vector Error per Subaperture", zh),
                   fontsize=11, fontweight="bold", pad=8)
     cax = fig.add_axes([(x1 + 4.08) / FIG_W, (FIG_H - row2_top - h_ax) / FIG_H,
                         0.18 / FIG_W, h_ax / FIG_H])
@@ -1056,7 +1056,6 @@ def plot_zernike_modal_analysis(mode_series, basis, out_path, title=None, zh=Non
 
     keep = basis.mode_n > 0
     n_modes = int(keep.sum())
-    m_n = basis.mode_n[keep]
 
     S_l, S_r = 7.25, 4.35
     gap = 0.72

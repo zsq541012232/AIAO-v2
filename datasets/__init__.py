@@ -9,7 +9,7 @@ import importlib
 
 from .hartmann import (HartmannDataset, HartmannSimDataset, ZernikeLabeledSlopeDataset,
                        center_psf, centroid_xy, find_labeled_hartmann_indices,
-                       get_indices_from_dir, load_slope_labels,
+                       get_indices_from_dir as get_indices_from_dir, load_slope_labels,
                        load_zernike_vector_full,
                        split_dataset as split_hartmann_dataset,
                        split_real_label_indices)
@@ -259,7 +259,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
                              kwargs.get("sigma_blur_px", 0.6), num_subap,
                              image_size or 256, outer_radius)
             meta = dict(num_subap=layout["num_subap"], cell_px=cell_px,
-                        image_size=image_size or 256, outer_radius=outer_radius,
+                        image_size=image_size or 256, outer_radius=float(layout["outer_radius"]),
                         img_scale=kwargs.get("img_scale", "auto"),
                         slope_per_px=opt.slope_per_px, simulated=False,
                         has_target=True, paired=True, layout=layout,
@@ -293,7 +293,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
                              image_size, outer_radius)
             layout = build_subap_pixel_layout(num_subap, cell_px, image_size, outer_radius)
             meta = dict(num_subap=layout["num_subap"], cell_px=cell_px,
-                        image_size=image_size, outer_radius=outer_radius,
+                        image_size=image_size, outer_radius=float(layout["outer_radius"]),
                         slope_per_px=opt.slope_per_px, simulated=True,
                         has_target=True, layout=layout, split_indices=split_info,
                         sim_config=cfg_d)
@@ -332,7 +332,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
                          cfg.num_subap, image_size, outer_radius)
         layout = build_subap_pixel_layout(cfg.num_subap, cell_px, image_size, outer_radius)
         meta = dict(num_subap=layout["num_subap"], cell_px=cell_px,
-                    image_size=image_size, outer_radius=outer_radius,
+                    image_size=image_size, outer_radius=float(layout["outer_radius"]),
                     slope_per_px=opt.slope_per_px, spot_fwhm_px=cfg.spot_fwhm_px,
                     simulated=True, has_target=True, layout=layout,
                     sim_config=asdict(cfg))
@@ -354,6 +354,7 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
 __all__ = [
     "HartmannDataset", "HartmannSimDataset", "ZernikeLabeledSlopeDataset",
     "find_labeled_hartmann_indices", "split_real_label_indices", "load_zernike_vector_full",
+    "get_indices_from_dir", "get_zernike_indices", "simulate_from_phase",
     "AOLoopSimulator", "AOLoopConfig", "AOLoopTorchDataset", "AOClosedLoopConfig",
     "REGIME_NAMES", "REGIME_LABEL_ZH", "export_synthetic_real_zernike_dataset",
     "load_slope_labels",

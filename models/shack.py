@@ -108,7 +108,7 @@ class ShackRestoreNet(nn.Module):
         layout = build_subap_pixel_layout(num_subap, cell_px, image_size, outer_radius)
         grid = image_size // cell_px
         self.num_subap, self.cell_px, self.image_size = num_subap, cell_px, image_size
-        self.outer_radius = float(outer_radius)
+        self.outer_radius = float(layout["outer_radius"])
         self.in_channels = in_channels
         self.grid = grid
         self.base_ch, self.dim, self.depth, self.heads = base_ch, dim, depth, heads

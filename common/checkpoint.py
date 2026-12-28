@@ -17,7 +17,7 @@ def load_checkpoint(path, device="cpu"):
     """加载 .pth，统一返回 (ckpt, state_dict, model_config, saved_args, meta) 五元组。"""
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"找不到权重文件: {path}")
-    ck = torch.load(path, map_location=device, weights_only=False)
+    ck = torch.load(path, map_location=device, weights_only=True)
     if not isinstance(ck, dict):
         ck = {"state_dict": ck}
     sd = ck["state_dict"] if "state_dict" in ck else ck
@@ -65,12 +65,23 @@ def infer_model_config(task, model_name=None, ckpt=None, overrides=None):
         model_name = {"shack": "shack", "hartmann": "hartmann"}.get(task, "zernike_unet")
 
     def pick(key, default, mcfg_key=None):
-        if key in ov:
-            return ov[key]
+        # 同时接受 CLI 参数名（如 num_modes）与模型构造参数名（如 num_outputs）作为 overrides 键
+        keys = list(dict.fromkeys(k for k in (key, mcfg_key) if k))
+        ov_vals = [ov[k] for k in keys if k in ov and ov[k] is not None]
+        if ov_vals:
+            if any(v != ov_vals[0] for v in ov_vals[1:]):
+                raise ValueError("overrides 中存在冲突键值: " +
+                                 ", ".join(f"{k}={ov[k]}" for k in keys if k in ov))
+            return ov_vals[0]
         mk = mcfg_key or key
         if mcfg.get(mk) is not None:
             return mcfg[mk]
-        return sa.get(key, default) if sa.get(key) is not None else default
+        if mcfg_key and mcfg.get(key) is not None:
+            return mcfg[key]
+        for k in keys:
+            if sa.get(k) is not None:
+                return sa[k]
+        return default
 
     prefixes = ov.get("prefixes") or sa.get("prefixes") or "IFimg,DFimg"
     if isinstance(prefixes, str):
@@ -88,7 +99,7 @@ def infer_model_config(task, model_name=None, ckpt=None, overrides=None):
             cell_px=int(pick("cell_px", 16)),
             image_size=int(pick("image_size", 256)),
             outer_radius=float(pick("outer_radius", 0.90)),
-            in_channels=int(mcfg.get("in_channels") or 1),
+            in_channels=int(pick("in_channels", int(mcfg.get("in_channels") or 1))),
             base_ch=int(pick("base_ch", 32)),
             dim=int(pick("dim", 128)),
             depth=int(pick("depth", 6)),
@@ -104,13 +115,13 @@ def infer_model_config(task, model_name=None, ckpt=None, overrides=None):
     elif model_name == "zernike_resnet":
         cfg = dict(
             num_outputs=int(pick("num_modes", 35, mcfg_key="num_outputs")),
-            in_channels=int(mcfg.get("in_channels") or in_ch_default),
+            in_channels=int(pick("in_channels", int(mcfg.get("in_channels") or in_ch_default))),
             weight_path=None,
         )
     else:
         cfg = dict(
             num_outputs=int(pick("num_modes", 35, mcfg_key="num_outputs")),
-            in_channels=int(mcfg.get("in_channels") or in_ch_default),
+            in_channels=int(pick("in_channels", int(mcfg.get("in_channels") or in_ch_default))),
             base_channels=int(pick("base_channels", 64)),
         )
     return model_name, cfg

@@ -3,9 +3,9 @@
 
 数据目录约定：
     <data_dir>/
-        IFimg{idx}.jpg        在焦 PSF
-        DFimg{idx}.jpg        离焦 PSF
-        ZerCof{idx}.txt       35 个系数，每行一个
+        IFimg{idx}.{jpg,png,...}  在焦 PSF（支持 jpg/jpeg/png/tif/tiff/bmp）
+        DFimg{idx}.{jpg,png,...}  离焦 PSF
+        ZerCof{idx}.txt           35 个系数，每行一个
 """
 import glob
 import os
@@ -16,6 +16,8 @@ from PIL import Image
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 from torchvision import transforms
+
+from .hartmann import _find_image
 
 
 class Log1pTransform:
@@ -63,7 +65,14 @@ def _build_transform(use_log_preprocess):
 
 
 def _read_gray(path):
-    return np.array(Image.open(path).convert("L"))
+    """读灰度图：uint8 返回 uint8（ToTensor 自动除以 255）；16-bit PNG 保留动态范围映射到 [0,1]。"""
+    with Image.open(path) as im:
+        arr = np.asarray(im)
+        if arr.ndim != 2:
+            return np.array(im.convert("L"))
+    if arr.dtype == np.uint16:
+        return arr.astype(np.float32) / 65535.0
+    return np.array(Image.fromarray(arr).convert("L"))
 
 
 class ZernikeDataset(Dataset):
@@ -85,7 +94,7 @@ class ZernikeDataset(Dataset):
         file_idx = self.indices[idx]
         imgs = []
         for prefix in self.prefixes:
-            path = os.path.join(self.data_dir, f"{prefix}{file_idx}.jpg")
+            path = _find_image(self.data_dir, prefix, file_idx)
             imgs.append(_read_gray(path))
 
         stacked = np.stack(imgs, axis=-1)

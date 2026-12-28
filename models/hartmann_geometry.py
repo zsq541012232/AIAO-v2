@@ -17,37 +17,117 @@ import numpy as np
 def _select_grid_points(num_subap=148):
     """在井字网格上选出圆内的 num_subap 个点（网格单位，半整数坐标）。
 
-    顺序在此固定：按 (r², 极角) 排序，标签生成与网络采样共用。
+    优先取完整圆环；当 num_subap 落在某一环中间（非整圈截断）时，从最外边界环按极角
+    均匀选取所需点数（点数是 4 的倍数时保持 90° 旋转对称），不按行优先顺序硬切半环。
+    最终顺序固定：按 (r², 极角) 排序，标签生成与网络采样共用。
     """
-    lim = 14
-    ij = np.array([(i + 0.5, j + 0.5)
-                   for j in range(-lim, lim + 1)
-                   for i in range(-lim, lim + 1)], dtype=np.float64)
-    r2 = (ij ** 2).sum(1)
-    cut = None
-    for u in np.unique(np.round(r2, 6)):
-        if int((r2 < u - 1e-9).sum()) == num_subap:
-            cut = u
-            break
-    if cut is None:
-        sel = ij[np.argsort(r2, kind="stable")[:num_subap]]
-    else:
-        sel = ij[r2 < cut - 1e-9]
-        order = np.lexsort((np.arctan2(sel[:, 1], sel[:, 0]), (sel ** 2).sum(1)))
-        sel = sel[order]
+    num_subap = int(num_subap)
+    if num_subap < 1:
+        raise ValueError(f"num_subap 必须 >= 1，收到 {num_subap}")
+    lim = max(14, int(np.ceil(np.sqrt(num_subap))) + 3)
+    while True:
+        ij = np.array([(i + 0.5, j + 0.5)
+                       for j in range(-lim, lim + 1)
+                       for i in range(-lim, lim + 1)], dtype=np.float64)
+        if len(ij) >= num_subap:
+            r2 = (ij ** 2).sum(1)
+            uniq = np.unique(np.round(r2, 6))
+            cum = np.array([int((r2 <= u + 1e-6).sum()) for u in uniq])
+            if cum[-1] >= num_subap:
+                break
+        lim *= 2
 
+    # 严格内环点数 < num_subap 且包含边界环后点数 >= num_subap 的最小环
+    u_cut = next(u for u in uniq if int((r2 <= u + 1e-6).sum()) >= num_subap)
+    inner = ij[r2 < u_cut - 1e-6]
+    if len(inner) == num_subap:
+        sel = inner
+    else:
+        ring = ij[np.abs(r2 - u_cut) <= 1e-6]
+        ring = ring[np.argsort(np.arctan2(ring[:, 1], ring[:, 0]), kind="stable")]
+        m = num_subap - len(inner)
+        M = len(ring)
+        if m % 4 == 0:
+            # 在一个象限内按角度等距选 m/4 个点，再旋转复制 4 份，严格保持 90° 旋转对称
+            ang = np.arctan2(ring[:, 1], ring[:, 0])
+            q_idx = np.flatnonzero((ang >= 0.0) & (ang < np.pi / 2.0 - 1e-9))
+            q_idx = q_idx[np.argsort(ang[q_idx], kind="stable")]
+            k = m // 4
+            pick_local = np.unique(np.clip(np.round((np.arange(k) + 0.5) * len(q_idx) / k - 0.5).astype(int),
+                                           0, len(q_idx) - 1))
+            if len(pick_local) < k:
+                pick_local = np.linspace(0, len(q_idx) - 1, k).round().astype(int)
+            base_ang = ang[q_idx[pick_local]]
+            chosen_ang = np.concatenate([base_ang + q * (np.pi / 2.0) for q in range(4)])
+            ring_ang = np.arctan2(ring[:, 1], ring[:, 0])
+            chosen_idx = []
+            for a in chosen_ang:
+                j = int(np.argmin(np.abs(np.angle(np.exp(1j * (ring_ang - a))))))
+                if j not in chosen_idx:
+                    chosen_idx.append(j)
+            for j in np.argsort(np.abs(np.arange(M)[:, None]
+                                        - np.asarray(chosen_idx)[None, :]).min(1)):
+                if len(chosen_idx) >= m:
+                    break
+                if int(j) not in chosen_idx:
+                    chosen_idx.append(int(j))
+            extra = ring[np.sort(np.asarray(chosen_idx[:m], dtype=int))]
+            sel = np.concatenate([inner, extra], axis=0)
+        else:
+            # 非 4 的倍数：按极角均匀取样
+            extra_idx = []
+            for j in range(m):
+                idx = int(round((j + 0.5) * M / m)) % M
+                if idx not in extra_idx:
+                    extra_idx.append(idx)
+            for j in range(M):
+                if len(extra_idx) >= m:
+                    break
+                if j not in extra_idx:
+                    extra_idx.append(j)
+            extra = ring[np.sort(np.asarray(extra_idx[:m], dtype=int))]
+            sel = np.concatenate([inner, extra], axis=0)
+
+    order = np.lexsort((np.arctan2(sel[:, 1], sel[:, 0]), (sel ** 2).sum(1)))
+    sel = sel[order]
     assert len(sel) == num_subap, f"子孔径数量错误: {len(sel)} != {num_subap}"
     return sel
+
+
+def _max_safe_outer_radius(rmax):
+    """最外圈中心归一化半径的安全上限，使边缘整格四个角点都落在光瞳内。"""
+    return float(rmax / (rmax + np.sqrt(0.5)) * (1.0 - 1e-4))
+
+
+def resolve_outer_radius(num_subap=148, outer_radius=0.90):
+    """解析实际生效的 outer_radius（保证最外圈子孔径整格在光瞳内，且幂等）。
+
+    默认 0.90 在 148 个子孔径时保持不变；小阵列（如 10/20/50/100 个）下 0.90 会使边缘
+    子孔径角点落到光瞳外，这里自动下调到安全上限，保证标签与像素布局坐标一致。
+    """
+    sel = _select_grid_points(num_subap)
+    rmax = float(np.sqrt((sel ** 2).sum(1)).max())
+    if rmax <= 1e-8:
+        raise ValueError(f"无法为 num_subap={num_subap} 构建有效几何（rmax={rmax}）")
+    cap = _max_safe_outer_radius(rmax)
+    if outer_radius is None:
+        return cap
+    or_val = float(outer_radius)
+    if or_val <= 0:
+        raise ValueError(f"outer_radius 必须为正数，收到 {outer_radius}")
+    return float(min(or_val, cap))
 
 
 def build_circular_subap_coords(num_subap=148, outer_radius=0.90):
     """生成子孔径中心坐标 float32 [num_subap, 2]（归一化域，光瞳半径 = 1.0）。
 
-    顺序在此固定：按 (r², 极角) 排序，标签生成与网络采样共用。
+    outer_radius 会经 `resolve_outer_radius` 约束在安全范围内，与像素布局一致。
+    顺序固定：按 (r², 极角) 排序，标签生成与网络采样共用。
     """
     sel = _select_grid_points(num_subap)
-    rmax = np.sqrt((sel ** 2).sum(1)).max()
-    return (sel * (outer_radius / max(rmax, 1e-8))).astype(np.float32)
+    rmax = float(np.sqrt((sel ** 2).sum(1)).max())
+    or_eff = resolve_outer_radius(num_subap, outer_radius)
+    return (sel * (or_eff / max(rmax, 1e-8))).astype(np.float32)
 
 
 def build_subap_pixel_layout(num_subap=148, cell_px=16, image_size=256,
@@ -76,6 +156,7 @@ def build_subap_pixel_layout(num_subap=148, cell_px=16, image_size=256,
         raise ValueError(f"image_size={image_size} 必须能被 cell_px={cell_px} 整除")
     sel = _select_grid_points(num_subap)
     rmax = float(np.sqrt((sel ** 2).sum(1)).max())
+    outer_radius = resolve_outer_radius(num_subap, outer_radius)
 
     n_cells = int(np.ceil(2.0 * rmax - 1e-6))
     offset = (image_size - n_cells * cell_px) / 2.0
@@ -103,6 +184,7 @@ def build_subap_pixel_layout(num_subap=148, cell_px=16, image_size=256,
         token_index_map=token_index_map,
         num_subap=int(num_subap), cell_px=int(cell_px),
         image_size=int(image_size), n_cells=n_cells, offset_px=offset,
+        outer_radius=float(outer_radius),
         pupil_radius_px=float(pupil_radius_px), spacing_px=float(cell_px),
     )
 

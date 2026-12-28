@@ -1,4 +1,5 @@
 #include "tensorrt_infer.h"
+#include "sidecar_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,11 +43,11 @@ long long volume(const nvinfer1::Dims& d) {
 
 // 阈值化强度加权质心 → 把光斑移到中心所需的位移 (dx, dy)。
 // 与训练侧 datasets/hartmann.py 的 centroid_xy 逐式对应（仅 kSlopes 使用）。
-void centroid_shift(const unsigned char* img, int h, int w,
+void centroid_shift(const unsigned char* img, int h, int w, float thr_ratio,
                     float* dx, float* dy) {
     unsigned char vmax = 0;
     for (int i = 0; i < h * w; ++i) vmax = std::max(vmax, img[i]);
-    const float thr = vmax * CENTER_THR_RATIO;
+    const float thr = vmax * thr_ratio;
     double s = 0.0, sx = 0.0, sy = 0.0;
     for (int y = 0; y < h; ++y) {
         const unsigned char* row = img + y * w;
@@ -128,6 +129,13 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
     const nvinfer1::Dims input_dims = engine_->getBindingDimensions(input_idx_);
     const nvinfer1::Dims output_dims = engine_->getBindingDimensions(output_idx_);
 
+    // 重置预处理参数为默认（重复 loadEngine 时不残留上一次配置），随后读取 sidecar 覆盖
+    slope_divisor_ = NORMALIZE_DIVISOR;
+    slope_center_ = NORMALIZE_CENTER;
+    slope_center_thr_ = CENTER_THR_RATIO;
+    shack_u8_scale_ = 255.0f;
+    shack_u16_scale_ = 65535.0f;
+
     // 4. 按形状识别模型类型并严格校验（拒绝动态 shape 的 -1 维、batch!=1、通道不符等）
     bool is_slopes = false, is_shack = false;
     if (input_dims.nbDims == 4 && output_dims.nbDims == 2) {
@@ -142,8 +150,44 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
                     output_dims.d[3] == input_dims.d[3]);
     }
 
+    // 4b. 读取 sidecar 预处理参数并校验与 engine 形状是否匹配（拒绝 zernike 或错配 sidecar）
+    aiao_sidecar::PreprocessSidecar sc;
+    aiao_sidecar::loadPreprocessSidecar(engine_path, sc);
+    if (sc.present) {
+        const bool sc_shack = (sc.kind == "shack_image") || (sc.model_name == "shack");
+        if (sc.model_name.rfind("zernike", 0) == 0 || sc.kind == "zernike_coef" ||
+            (!sc.kind.empty() && sc.kind != "slope_psf" && sc.kind != "shack_image")) {
+            printf("[TensorRT] sidecar 标识了 C++ 不支持的模型/预处理类型：model_name=%s kind=%s\n",
+                   sc.model_name.c_str(), sc.kind.c_str());
+            printf("           C++ 仅支持 hartmann 斜率模型与 shack 图像复原模型\n");
+            return false;
+        }
+        if (!sc.kind.empty() && sc_shack != is_shack) {
+            printf("[TensorRT] sidecar preprocess.kind=%s 与 engine 形状类型（%s）不一致，拒绝加载\n",
+                   sc.kind.c_str(), is_shack ? "kShackImage" : "kSlopes");
+            return false;
+        }
+        if (sc.has_cpp_model_kind && sc.cpp_model_kind != (is_shack ? 1 : 0)) {
+            printf("[TensorRT] sidecar cpp_model_kind=%d 与 engine 形状类型不一致，拒绝加载\n",
+                   sc.cpp_model_kind);
+            return false;
+        }
+        if (is_slopes) {
+            slope_divisor_ = static_cast<float>(sc.divisor);
+            slope_center_ = sc.center;
+            slope_center_thr_ = static_cast<float>(sc.center_thr);
+        } else if (is_shack) {
+            shack_u8_scale_ = static_cast<float>(sc.u8_scale > 0.0 ? sc.u8_scale : 255.0);
+            shack_u16_scale_ = static_cast<float>(sc.u16_scale > 0.0 ? sc.u16_scale : 65535.0);
+        }
+    }
+
     if (is_slopes) {
         kind_ = ModelKind::kSlopes;
+        printf("[TensorRT] slope preprocess: divisor=%.6g center=%s center_thr=%.4g (%s)\n",
+               static_cast<double>(slope_divisor_), slope_center_ ? "true" : "false",
+               static_cast<double>(slope_center_thr_),
+               sc.present ? sc.path_used.c_str() : "default/no-sidecar");
         printf("[TensorRT] kind=kSlopes  input dims: [%lld, %lld, %lld, %lld], output dims: [%lld, %lld]\n",
                static_cast<long long>(input_dims.d[0]), static_cast<long long>(input_dims.d[1]),
                static_cast<long long>(input_dims.d[2]), static_cast<long long>(input_dims.d[3]),
@@ -200,12 +244,14 @@ bool TensorRTInfer::loadEngine(const std::string& engine_path) {
 
 void TensorRTInfer::preprocess(const unsigned char* img_if,
                                const unsigned char* img_podf,
-                               float* input_buffer) {
+                               float* input_buffer,
+                               float img_scale_override) {
     const int h = input_h_, w = input_w_, plane_sz = h * w;
     const unsigned char* src[2] = {img_if, img_podf};
-    const float inv = NORMALIZE_DIVISOR > 0.0f ? 1.0f / NORMALIZE_DIVISOR : 1.0f;
+    const float div = (img_scale_override > 0.0f) ? img_scale_override : slope_divisor_;
+    const float inv = div > 0.0f ? 1.0f / div : 1.0f;
 
-    if (!NORMALIZE_CENTER) {
+    if (!slope_center_) {
         for (int c = 0; c < 2; ++c) {
             float* dst = input_buffer + c * plane_sz;
             const unsigned char* s = src[c];
@@ -219,7 +265,7 @@ void TensorRTInfer::preprocess(const unsigned char* img_if,
     std::vector<float> ax(w);
     for (int c = 0; c < 2; ++c) {
         float dx, dy;
-        centroid_shift(src[c], h, w, &dx, &dy);
+        centroid_shift(src[c], h, w, slope_center_thr_, &dx, &dy);
         for (int x = 0; x < w; ++x) {
             const float sx = x - dx;
             x0[x] = static_cast<int>(std::floor(sx));
@@ -298,7 +344,8 @@ bool TensorRTInfer::runPipeline(std::vector<float>& out) {
 
 bool TensorRTInfer::infer(const unsigned char* img_if,
                           const unsigned char* img_podf,
-                          std::vector<float>& slopes) {
+                          std::vector<float>& slopes,
+                          float img_scale) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (!img_if || !img_podf) return false;
     if (kind_ != ModelKind::kSlopes) {
@@ -307,7 +354,7 @@ bool TensorRTInfer::infer(const unsigned char* img_if,
     }
     if (!context_) return false;
 
-    preprocess(img_if, img_podf, input_host_.data());
+    preprocess(img_if, img_podf, input_host_.data(), img_scale);
     return runPipeline(slopes);
 }
 
@@ -322,7 +369,7 @@ bool TensorRTInfer::inferImage(const unsigned char* img,
     }
     if (!context_) return false;
 
-    const float scale = (img_scale > 0.0f) ? img_scale : 255.0f;
+    const float scale = (img_scale > 0.0f) ? img_scale : shack_u8_scale_;
     scale_image_to_float(img, scale, clip01, input_host_.data());
     return runPipeline(out_img);
 }
@@ -338,7 +385,7 @@ bool TensorRTInfer::inferImage16(const unsigned short* img,
     }
     if (!context_) return false;
 
-    const float scale = (img_scale > 0.0f) ? img_scale : 65535.0f;
+    const float scale = (img_scale > 0.0f) ? img_scale : shack_u16_scale_;
     scale_image_to_float(img, scale, clip01, input_host_.data());
     return runPipeline(out_img);
 }

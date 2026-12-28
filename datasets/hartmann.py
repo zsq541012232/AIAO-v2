@@ -32,8 +32,6 @@ from PIL import Image
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
-from models.hartmann_geometry import build_circular_subap_coords
-
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 
 
@@ -242,6 +240,12 @@ class ZernikeLabeledSlopeDataset(Dataset):
                 if not os.path.exists(hs_path):
                     raise FileNotFoundError(f"缺少斜率标签: {hs_path}")
                 s = load_slope_labels(hs_path, num_subap).astype(np.float64)
+                if exclude_tilt:
+                    # 公共 tilt 在每个子孔径上对应同一常数斜率向量，减去子孔径均值即精确剔除；
+                    # 与输入端 center_psf 归中消除整体倾斜可观测性一致
+                    s2 = s.reshape(num_subap, 2)
+                    s2 = s2 - s2.mean(axis=0, keepdims=True)
+                    s = s2.reshape(-1)
                 self.slopes_all[i] = s
                 self.coefs[i] = basis.coefs_from_slopes(s).astype(np.float32)
                 self.label_kinds.append("slope")

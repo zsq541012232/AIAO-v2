@@ -121,7 +121,7 @@ def plot_transfer_overview(model_order, regime_table, real_table, out_path,
     w_a = [real_table[m].get("wave_remaining", 0.0) for m in model_order]
     x3 = np.arange(len(model_order))
     bw = 0.34
-    b1 = ax3.bar(x3 - bw / 2, w_b, bw, color=PALETTE["slate"], label="不校正入射波前 RMS")
+    ax3.bar(x3 - bw / 2, w_b, bw, color=PALETTE["slate"], label="不校正入射波前 RMS")
     b2 = ax3.bar(x3 + bw / 2, w_a, bw, color=[MODEL_COLORS.get(m, PALETTE["blue"]) for m in model_order],
                  label="用模型斜率拟合校正后剩余 RMS")
     for b, v in zip(b2, w_a):
@@ -173,7 +173,6 @@ def plot_closed_loop_benchmark(rollouts_by_model, out_path, labels=None, dpi=140
     fig = plt.figure(figsize=(14.8, 9.0), constrained_layout=True)
     fig.patch.set_facecolor("white")
     gs = fig.add_gridspec(2, 3)
-    steps = first[gains[0]]["steps"]
 
     for j, gk in enumerate(gains):
         ax = fig.add_subplot(gs[0, j])

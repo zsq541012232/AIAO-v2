@@ -22,7 +22,7 @@ class ZernikeNet(nn.Module):
         resnet = models.resnet34(weights=None)
         if weight_path and os.path.exists(weight_path):
             try:
-                resnet.load_state_dict(torch.load(weight_path, weights_only=False))
+                resnet.load_state_dict(torch.load(weight_path, map_location="cpu", weights_only=True))
                 print(f"    Successfully loaded ResNet34 weights from {weight_path}")
             except Exception as e:
                 print(f"    Error loading weights: {e}. Training from scratch.")
