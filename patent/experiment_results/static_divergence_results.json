@@ -1,0 +1,85 @@
+{
+  "gain": 0.3,
+  "n_episodes": 20,
+  "steps": 80,
+  "seed": 2026,
+  "jump_frame": 10,
+  "jump_perturb_rad": 4.0,
+  "rep_episode_index": 10,
+  "snap_frames": [
+    9,
+    24,
+    39,
+    80
+  ],
+  "diverged_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    10,
+    12,
+    13,
+    17,
+    19
+  ],
+  "static_div_count": 12,
+  "static_conv_count": 8,
+  "static_init_mean": 0.43845582753419876,
+  "static_fin_mean": 1.6844650046899914,
+  "static_fin_median": 1.6142857074737549,
+  "static_conv_rate": 0.4,
+  "static_div_rate": 0.6,
+  "static_div_subset_init_mean": 0.38382874925931293,
+  "static_div_subset_fin_mean": 2.7540410359700522,
+  "static_div_subset_fin_min": 1.4827938079833984,
+  "static_div_subset_fin_max": 5.699291229248047,
+  "static_last20_cos_mean_all": -0.0549954133032468,
+  "anti_fin_mean": 0.0850556518882513,
+  "anti_fin_median": 0.07591747120022774,
+  "anti_fin_max": 0.1523495614528656,
+  "anti_conv_rate": 1.0,
+  "static_rec_conv_rate": 0.4,
+  "anti_post_jump_med_rms": 0.6391417682170868,
+  "anti_last20_cos_mean_all": 0.9115123545760494,
+  "anti_max_curve": 0.6876627206802368,
+  "static_max_curve": 5.699291229248047,
+  "rep_pre_jump_rms": 0.04383724927902222,
+  "rep_static_fin_rms": 1.4827938079833984,
+  "rep_anti_fin_rms": 0.05313535034656525,
+  "rep_static_cos_last20": -0.7885579235816061,
+  "rep_anti_cos_last20": 0.9103834198445208,
+  "rep_static_cos_at_snap": [
+    0.702,
+    -0.417,
+    -0.428,
+    -0.818
+  ],
+  "rep_static_rms_at": [
+    0.044,
+    0.461,
+    0.669,
+    1.483
+  ],
+  "rep_anti_rms_at": [
+    0.037,
+    0.074,
+    0.093,
+    0.053
+  ],
+  "rep_peak_ratio_static": [
+    0.927,
+    0.32,
+    0.281,
+    0.088
+  ],
+  "rep_peak_ratio_anti": [
+    0.948,
+    0.827,
+    0.703,
+    0.895
+  ]
+}

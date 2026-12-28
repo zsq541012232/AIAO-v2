@@ -227,9 +227,6 @@ def pbox_v2(ax, x, y, w, h, title, lines=(), ref=None, lw=1.6,
             title_size=12.0, body_size=11.0, line_sp=0.29, header=True, ls="-"):
     K = "#000000"
     ax.add_patch(Rectangle((x, y), w, h, fc="white", ec=K, lw=lw, ls=ls, zorder=2))
-    if ref is not None:
-        ax.text(x + w, y + h + 0.04, str(ref), ha="right", va="bottom",
-                fontsize=10.5, fontweight="bold", color=K, zorder=7)
     if not header:
         if lines:
             ax.text(x + w / 2, y + h * 0.68, title, ha="center", va="center",
@@ -275,14 +272,13 @@ def fig01():
     # 离线训练部署框 108
     ax.add_patch(Rectangle((4.85, 5.92), 3.30, 0.76, fc="white", ec=K, lw=1.5, ls=(0, (5, 3)), zorder=2))
     ax.text(6.50, 6.43, "离线抗发散数据集训练模块", ha="center", va="center", fontsize=11.5, fontweight="bold", color=K, zorder=5)
-    ax.text(6.50, 6.11, "四场景数据训练（图 4）→ 固化权重", ha="center", va="center", fontsize=10.5, color=K, zorder=5)
-    ax.text(8.15, 6.70, "108", ha="right", va="bottom", fontsize=10.5, fontweight="bold", color=K)
+    ax.text(6.50, 6.11, "四场景数据训练后固化权重", ha="center", va="center", fontsize=10.5, color=K, zorder=5)
     arr((7.11, 5.92), (7.11, 5.70))
     ax.text(7.24, 5.81, "部署", ha="left", va="center", fontsize=10.5, color=K,
             bbox=dict(boxstyle="square,pad=0.03", fc="white", ec="none"))
 
     # 在线闭环容器
-    pgroup_v2(ax, 0.18, 1.20, 8.04, 4.50, "在线闭环控制回路（帧周期 T = 4 ms，250 Hz）")
+    pgroup_v2(ax, 0.18, 1.20, 8.04, 4.50, "在线闭环控制回路")
 
     # 第一行：101 -> 求和点 -> 102 -> 103 -> 104
     y1, h1 = 3.85, 1.50
@@ -319,7 +315,7 @@ def fig01():
             [r"$\mathbf{u}=\mathbf{M}\mathbf{a}_{\mathrm{DM}}$", "预存矩阵一次相乘"], ref="106")
     rects.append(("106", (3.65, y2, 1.95, h2)))
     pbox_v2(ax, 1.30, y2, 1.85, h2, "连续面形变形镜",
-            ["11×11 阵列（121 个）", "高斯影响函数矩阵 H"], ref="107")
+            ["11×11 阵列共 121 个", "高斯影响函数矩阵 H"], ref="107")
     rects.append(("107", (1.30, y2, 1.85, h2)))
 
     arr((7.11, y1), (7.11, y2 + h2))
@@ -336,7 +332,7 @@ def fig01():
     plabel(ax, 2.34, 3.32, "DM 补偿相位反馈", size=11, ha="left")
 
     # 性能监控旁路 109
-    pbox_v2(ax, 1.30, 0.10, 5.80, 0.78, "性能监控与可视化模块（只读旁路）",
+    pbox_v2(ax, 1.30, 0.10, 5.80, 0.78, "性能监控与可视化旁路模块",
             ["记录残余 RMS、收敛率与 PSF，不参与控制计算"], ref="109",
             header=False, title_size=11.5, body_size=10.5)
     arr((2.05, y2), (2.05, 0.88), ls=(0, (4, 3)))
@@ -371,14 +367,14 @@ def fig02(res_map=None):
         ax.add_patch(FancyArrowPatch(p1, p2, arrowstyle="-|>", mutation_scale=12.5,
                                      lw=1.6, color=K, shrinkA=0, shrinkB=0, zorder=6))
 
-    ax.text(0.22, 7.02, "离线预计算（标定阶段执行一次，结果以矩阵形式预存）",
+    ax.text(0.22, 7.02, "离线预计算：标定阶段执行一次，结果以矩阵形式预存",
             ha="left", va="center", fontsize=12, fontweight="bold", color=K)
 
     xs = [0.22, 2.98, 5.74]
     w = 2.44
     y1, h1 = 5.15, 1.50
     pbox_v2(ax, xs[0], y1, w, h1, "目标模态与泽尼克基",
-            [r"模态向量 $\mathbf{a}\in\mathbb{R}^{15}$", r"基矩阵 $\mathbf{Z}$（15 列）"], ref="201")
+            [r"模态向量 $\mathbf{a}\in\mathbb{R}^{15}$", r"基矩阵 $\mathbf{Z}$ 共 15 列"], ref="201")
     pbox_v2(ax, xs[1], y1, w, h1, "目标相位与镜面高度",
             [r"$\boldsymbol{\phi}_{\mathrm{target}}=\mathbf{Z}\mathbf{a}$",
              r"$\mathbf{h}_{\mathrm{target}}=\frac{\lambda}{4\pi}\boldsymbol{\phi}_{\mathrm{target}}$"], ref="202")
@@ -392,10 +388,10 @@ def fig02(res_map=None):
     # 第二行右向左：204 -> 205 -> 206
     y2, h2 = 3.05, 1.50
     pbox_v2(ax, xs[2], y2, w, h2, "正则化伪逆求解",
-            [r"$\mathbf{H}^{+}$（Tikhonov 正则化）", r"正则参数 $\alpha=1\times10^{-3}$"], ref="204")
+            ["Tikhonov 正则化伪逆", r"正则参数 $\alpha=1\times10^{-3}$"], ref="204")
     pbox_v2(ax, xs[1], y2, w, h2, "映射矩阵离线合成",
             [r"$\mathbf{M}=\mathbf{H}^{+}\frac{\lambda}{4\pi}\mathbf{Z}$",
-             r"$\mathbf{M}\in\mathbb{R}^{121\times15}$（含 $4\pi/\lambda$）"], ref="205")
+             "含系数 $4\\pi/\\lambda$"], ref="205")
     pbox_v2(ax, xs[0], y2, w, h2, "在线致动器高度求解",
             [r"$\mathbf{u}(k)=\mathbf{M}\mathbf{a}_{\mathrm{DM}}(k)$", "一次矩阵乘法，输出 121 维"], ref="206")
     arr((6.96, y1), (6.96, y2 + h2))
@@ -405,7 +401,7 @@ def fig02(res_map=None):
 
     # 底部：影响函数叠加示意（左）+ 相位响应校核 207（右）
     ax.add_patch(Rectangle((0.22, 0.18), 4.78, 2.20, fc="white", ec=K, lw=1.6, zorder=2))
-    ax.text(2.61, 2.12, "影响函数叠加原理（一维截面示意）", ha="center", va="center",
+    ax.text(2.61, 2.12, "影响函数叠加原理一维截面", ha="center", va="center",
             fontsize=11.5, fontweight="bold", color=K, zorder=5)
     xp = np.linspace(0.40, 2.75, 300)
     centers = [0.80, 1.25, 1.70, 2.15, 2.60]
@@ -417,7 +413,7 @@ def fig02(res_map=None):
     ax.plot([0.40, 2.75], [0.42, 0.42], color=K, lw=1.5, zorder=4)
     for c in centers:
         ax.plot([c, c], [0.42, 0.31], color=K, lw=1.3, zorder=4)
-    ax.text(1.57, 0.24, "相邻致动器位置（间距 d）", ha="center", va="center", fontsize=9.5, color=K)
+    ax.text(1.57, 0.24, "相邻致动器位置，间距 d", ha="center", va="center", fontsize=9.5, color=K)
     ax.text(3.02, 1.42, r"影响函数宽度 $\sigma=0.65d$", ha="left", va="center", fontsize=10.5, color=K)
     ax.text(3.02, 0.92, r"反射相位放大 $\phi=\frac{4\pi}{\lambda}h$", ha="left", va="center", fontsize=10.5, color=K)
     ax.text(3.02, 0.46, "虚线：单元响应  实线：目标", ha="left", va="center", fontsize=9.5, color=K)
@@ -491,7 +487,7 @@ def fig03(ds=None):
                                      lw=1.6, color=K, shrinkA=0, shrinkB=0, zorder=6))
 
     # 上部：相位多样性双路成像光路（纯黑白线稿）
-    pgroup_v2(ax, 0.16, 3.86, 8.48, 3.68, "相位多样性双路成像光路（同步曝光）", size=11.5)
+    pgroup_v2(ax, 0.16, 3.86, 8.48, 3.68, "相位多样性双路同步曝光成像光路", size=11.5)
 
     # 入射畸变波前 -> 分束器 BS
     y_if, h_if = 5.68, 1.28
@@ -515,7 +511,7 @@ def fig03(ds=None):
             [r"$\mathcal{F}\{P\mathrm{e}^{j\phi_{\mathrm{res}}}\}$", "生成在焦 PSF"],
             title_size=11.5, body_size=10.5, line_sp=0.30)
     rects.append(("IF", (3.42, y_if, 2.12, h_if)))
-    pbox_v2(ax, 6.24, y_if, 2.28, h_if, "相机 1（在焦）",
+    pbox_v2(ax, 6.24, y_if, 2.28, h_if, "在焦相机 1",
             [r"在焦图像 $I_{\mathrm{IF}}$"],
             title_size=11.5, body_size=10.5)
     rects.append(("CAM1", (6.24, y_if, 2.28, h_if)))
@@ -529,7 +525,7 @@ def fig03(ds=None):
             [r"$\phi_{\mathrm{def}}=2\,\mathrm{rad}\cdot Z_4$"],
             title_size=11.5, body_size=10.5)
     rects.append(("DF", (3.42, y_df, 2.12, h_df)))
-    pbox_v2(ax, 6.24, y_df, 2.28, h_df, "相机 2（离焦）",
+    pbox_v2(ax, 6.24, y_df, 2.28, h_df, "离焦相机 2",
             [r"离焦图像 $I_{\mathrm{DF}}$"],
             title_size=11.5, body_size=10.5)
     rects.append(("CAM2", (6.24, y_df, 2.28, h_df)))
@@ -540,7 +536,7 @@ def fig03(ds=None):
     plabel(ax, 6.00, 5.50, "双路同时成像，对应同一残差波前", size=10.5)
 
     # 下部：真实仿真的点目标 PSF 与十字扩展目标图像（4 幅方图）
-    ax.text(W / 2, 3.50, "点目标 PSF 与十字扩展目标成像示例（同一残差波前）",
+    ax.text(W / 2, 3.50, "同一残差波前下的点目标 PSF 与十字扩展目标图像",
             ha="center", va="center", fontsize=11.5, fontweight="bold", color=K)
     if ds is not None:
         Xt, Xte, St = ds["Xt"], ds["Xte"], ds["St"]
@@ -553,8 +549,8 @@ def fig03(ds=None):
         ims = [Xt[idx, 0], Xt[idx, 1], Xte[idx, 0], Xte[idx, 1]]
     else:
         ims = _get_demo_images()["fig03"]
-    titles = ["在焦 PSF（点目标）", "离焦 PSF（点目标）",
-              "在焦图像（十字扩展目标）", "离焦图像（十字扩展目标）"]
+    titles = ["点目标在焦 PSF", "点目标离焦 PSF",
+              "扩展目标在焦图像", "扩展目标离焦图像"]
     side, gap = 1.84, 0.24
     x_start = (W - (4 * side + 3 * gap)) / 2.0
     y_img = 1.04
@@ -562,7 +558,7 @@ def fig03(ds=None):
         x = x_start + j * (side + gap)
         axs = ax.inset_axes([x, y_img, side, side], transform=ax.transData)
         axs.imshow(np.power(np.asarray(im, dtype=float) / 255.0, 0.8),
-                   cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+                   cmap="turbo", vmin=0, vmax=1, interpolation="nearest")
         axs.set_xticks([])
         axs.set_yticks([])
         for sp in axs.spines.values():
@@ -573,8 +569,7 @@ def fig03(ds=None):
                 fontsize=10.5, fontweight="bold", color=K)
 
     ax.text(W / 2, 0.52,
-            "注：十字靶标总能量归一化为 1；扩展目标图像为 " + r"$I_{\mathrm{img}}=O\ast\mathrm{PSF}$" +
-            "（二维卷积），离焦为 Noll 第 4 阶。",
+            "注：十字靶标总能量归一化为 1，扩展目标图像由靶标与对应 PSF 作二维卷积得到，离焦取 Noll 第 4 阶。",
             ha="center", va="center", fontsize=10.0, color=K)
 
     issues = check_text_overflow(fig, ax, rects)
@@ -600,7 +595,7 @@ def fig04():
 
     # 顶部主流程 401 -> 402 -> 403
     yt, ht, wt = 5.95, 1.30, 2.30
-    pbox_v2(ax, 0.35, yt, wt, ht, "环境初始化（仅一次）",
+    pbox_v2(ax, 0.35, yt, wt, ht, "环境初始化",
             ["Kolmogorov 相位屏", r"$\mathbf{a}_{\mathrm{DM}}(0)=\mathbf{0},\ k=0$"], ref="401")
     pbox_v2(ax, 3.25, yt, wt, ht, "相位屏连续平移演化",
             [r"冻结流平移 $x_k=o_x+k\Delta x$", r"计算残差 $\phi_{\mathrm{res}}$"], ref="402")
@@ -611,7 +606,7 @@ def fig04():
 
     # 场景抽样条 404
     pbox_v2(ax, 0.70, 4.85, 7.40, 0.62,
-            r"按概率 $p_A,\,p_B,\,p_C,\,p_D$ 独立抽取下一帧场景（括号内为优选示例）",
+            r"按概率 $p_A,\,p_B,\,p_C,\,p_D$ 独立抽取下一帧场景，下方为优选示例配比",
             ref="404", header=False, title_size=11.5)
     arr((7.30, yt), (7.30, 5.47))
 
@@ -622,10 +617,10 @@ def fig04():
     xs = [0.30, 2.46, 4.62, 6.78]
     # 最右 6.78+1.88=8.66，画布 8.8，留有 0.14 边距，可用
     specs = [
-        ("场景 A：开环态", [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=\mathbf{0}$", "覆盖原始湍流畸变"], "405", r"$p_A$ (20%)"),
-        ("场景 B：闭环中间态", [r"$g\in[0.2,\,0.8]$ 正增益", "按比例积分更新"], "406", r"$p_B$ (40%)"),
-        ("场景 C：误差边缘态", [r"$|g|\in[1.0,1.8]$，25% 取负", "加随机噪声积分"], "407", r"$p_C$ (20%)"),
-        ("场景 D：完全失锁态", [r"随机方向向量 $\mathbf{v}$ 覆盖", r"$\|\mathbf{v}\|_2\in[2.5,4.5]$ rad"], "408", r"$p_D$ (20%)"),
+        ("场景 A：开环态", [r"$\mathbf{a}_{\mathrm{DM}}(k+1)=\mathbf{0}$", "覆盖原始湍流畸变"], "405", r"$p_A=20\%$"),
+        ("场景 B：闭环中间态", [r"$g\in[0.2,\,0.8]$ 正增益", "按比例积分更新"], "406", r"$p_B=40\%$"),
+        ("场景 C：误差边缘态", [r"$|g|\in[1.0,1.8]$，25% 取负", "加随机噪声积分"], "407", r"$p_C=20\%$"),
+        ("场景 D：完全失锁态", [r"随机方向向量 $\mathbf{v}$ 覆盖", r"$\|\mathbf{v}\|_2\in[2.5,4.5]$ rad"], "408", r"$p_D=20\%$"),
     ]
     centers = []
     for x, (title, lines, ref, plab) in zip(xs, specs):
@@ -652,7 +647,6 @@ def fig04():
     ax.add_patch(Polygon(pts, closed=True, fc="white", ec=K, lw=1.6, zorder=3))
     ax.text(cx_d, cy_d + 0.14, "样本步数", ha="center", va="center", fontsize=10.5, fontweight="bold", color=K, zorder=5)
     ax.text(cx_d, cy_d - 0.15, r"$k\geq K$？", ha="center", va="center", fontsize=10.5, color=K, zorder=5)
-    ax.text(cx_d + wd / 2 - 0.05, cy_d + 0.42, "410", ha="left", va="bottom", fontsize=10.5, fontweight="bold", color=K)
     arr((4.60, 1.90), (cx_d - wd / 2, 1.90))
 
     # 411 输出训练集
@@ -714,7 +708,7 @@ def fig05(res=None):
             ["截负与最大值归一化", r"堆叠后 $\log(1+x)$"], ref="501", title_size=11.5, body_size=10.5)
 
     # 502 虚线分组框：包含四行两列网格中的 4 个卷积块（col3、col4 × 两行）
-    pgroup_v2(ax, 4.14, 0.70, 4.14, 3.86, "502 卷积特征提取模块")
+    pgroup_v2(ax, 4.14, 0.70, 4.14, 3.86, "卷积特征提取模块")
 
     conv_specs = [
         (xs[2], y1, "卷积块 1", "16 通道", r"$32\times32$"),
@@ -744,7 +738,7 @@ def fig05(res=None):
     arr((2.30, 1.645), (1.96, 1.645))
 
     ax.text(4.20, 0.28,
-            "注：各卷积块均含 BN+ReLU 与 2×2 池化；总参数 626,175；CPU 推理实测均值 0.72 ms（预算 0.85 ms）",
+            "注：各卷积块均含 BN+ReLU 与 2×2 池化；总参数 626,175；CPU 推理均值 0.72 ms，预算 0.85 ms",
             ha="center", va="center", fontsize=10, color=K)
 
     issues = check_text_overflow(fig, ax, rects)
@@ -783,13 +777,13 @@ def fig06():
     ax.set_ylim(-0.65, 6.05)
     ax.set_xticks(range(9))
     ax.set_xticklabels([str(t) for t in range(9)], fontsize=11)
-    ax.set_xlabel("时间 t（单位：ms）", fontsize=11.5, labelpad=6)
+    ax.set_xlabel("时间 t / ms", fontsize=11.5, labelpad=6)
 
     # 帧边界（纯黑线：边界虚线、帧间实线）
     ax.axvline(0, color="#000000", lw=1.3, ls="--", zorder=2)
     ax.axvline(8, color="#000000", lw=1.3, ls="--", zorder=2)
     ax.axvline(4, color="#000000", lw=1.8, zorder=2)
-    for x0, label in ((0.0, "第 k 帧（T = 4 ms）"), (4.0, "第 k+1 帧（T = 4 ms）")):
+    for x0, label in ((0.0, "第 k 帧周期 T = 4 ms"), (4.0, "第 k+1 帧周期 T = 4 ms")):
         ax.annotate("", xy=(x0 + 3.92, 5.12), xytext=(x0 + 0.08, 5.12),
                     arrowprops=dict(arrowstyle="<->", lw=1.3, color="#000000"), zorder=4)
         ax.text(x0 + 2.0, 5.48, label, ha="center", va="center",
@@ -802,7 +796,7 @@ def fig06():
     for sp in ("top", "right"):
         ax.spines[sp].set_visible(False)
     fig.subplots_adjust(left=0.235, right=0.985, top=0.97, bottom=0.22)
-    fig.text(0.5, 0.035, "注：图示为单帧时间预算分配，合计 3.90 ms < 4.00 ms 帧周期（250 Hz，余量 0.10 ms）。",
+    fig.text(0.5, 0.035, "注：单帧时间预算合计 3.90 ms，250 Hz 对应 4.00 ms 帧周期，剩余余量 0.10 ms。",
              ha="center", va="center", fontsize=10.5, color="#000000")
     return save_bw(fig, "fig06.png")
 
@@ -823,7 +817,7 @@ def fig07():
     ax.add_patch(Rectangle((0.10, 0.08), 8.60, 7.04, fc="white", ec=K, lw=1.7, zorder=1))
     ax.add_patch(Rectangle((0.10, 6.50), 8.60, 0.62, fc="#F2F2F2", ec=K, lw=1.5, zorder=2))
     ax.plot([0.10, 8.70], [6.50, 6.50], color=K, lw=1.5, zorder=3)
-    ax.text(4.40, 6.81, "无波前自适应光学闭环验证系统 · 实时监控界面（3 行 × 4 列面板）",
+    ax.text(4.40, 6.81, "无波前自适应光学闭环验证系统实时监控界面布局",
             ha="center", va="center", fontsize=12.0, fontweight="bold", color=K, zorder=4)
 
     titles = [
@@ -856,7 +850,7 @@ def fig07():
                     z = 0.22 * base
                 z = np.where(rr <= 0.95, z, np.nan)
                 axs = ax.inset_axes([x + 0.34, y + 0.06, 1.30, 1.30], transform=ax.transData)
-                axs.imshow(z, cmap="gray", vmin=-1.6, vmax=1.6, origin="lower", extent=(-1, 1, -1, 1))
+                axs.imshow(z, cmap="RdBu_r", vmin=-1.6, vmax=1.6, origin="lower", extent=(-1, 1, -1, 1))
                 axs.add_patch(Circle((0, 0), 0.95, fill=False, ec=K, lw=0.8))
                 axs.set_xlim(-1, 1)
                 axs.set_ylim(-1, 1)
@@ -892,7 +886,7 @@ def fig07():
                     im = demo["closed_cross"]
                 axs = ax.inset_axes([x + 0.31, y + 0.06, 1.36, 1.36], transform=ax.transData)
                 axs.imshow(np.power(np.asarray(im, dtype=float) / 255.0, 0.85),
-                           cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+                           cmap="turbo", vmin=0, vmax=1, interpolation="nearest")
                 axs.set_xticks([])
                 axs.set_yticks([])
                 for sp in axs.spines.values():
@@ -901,7 +895,7 @@ def fig07():
                     sp.set_linewidth(1.0)
 
     ax.text(4.40, 0.29,
-            "注：逐帧抓取画布并经 FFmpeg 编码为 H.264 视频（30 fps），同步输出收敛曲线与相位统计数据。",
+            "注：逐帧抓取画面并编码为 30 fps 的 H.264 监控视频，同步输出收敛曲线与相位统计数据。",
             ha="center", va="center", fontsize=10.0, color=K, zorder=5)
     return save_bw(fig, "fig07.png")
 
@@ -962,13 +956,13 @@ def fig09(ds):
         imgs = [Xt[idx, 0], Xt[idx, 1], Xte[idx, 0], Xte[idx, 1]]
         titles = ["在焦 PSF", "离焦 PSF", "扩展目标在焦", "扩展目标离焦"]
         for c in range(4):
-            axes[r, c].imshow(imgs[c], cmap="gray", vmin=0, vmax=255)
+            axes[r, c].imshow(np.power(np.asarray(imgs[c], dtype=float) / 255.0, 0.8), cmap="turbo", vmin=0, vmax=1, interpolation="nearest")
             axes[r, c].set_xticks([]); axes[r, c].set_yticks([])
             if r == 0:
                 axes[r, c].set_title(titles[c], fontsize=10, color="#123B66")
             if c == 0:
                 axes[r, c].set_ylabel(f"{nm}\nRMS={rms_w:.2f}λ", fontsize=9.6, color="#123B66")
-    fig.suptitle("抗发散数据集四类场景样本示例（图像最大值归一化后保存为 8 位灰度图）",
+    fig.suptitle("抗发散数据集四类场景样本示例",
                  fontsize=12.5, fontweight="bold")
     path = os.path.join(FIG_DIR, "fig09.png")
     fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.08)
