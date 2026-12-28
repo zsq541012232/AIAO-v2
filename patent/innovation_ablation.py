@@ -378,45 +378,54 @@ def eval_target_generalization(model, sim, device, n_test_each=300):
 # ---------------------------------------------------------------------------
 def make_figures(out, fig_dir):
     setup_cjk_font()
+    plt.rcParams.update({
+        "font.size": 11, "axes.labelsize": 11, "axes.titlesize": 12,
+        "xtick.labelsize": 10.5, "ytick.labelsize": 10.5, "legend.fontsize": 10,
+    })
     A = out["exp_A_loss"]
     B = out["exp_B_target"]
     order_a = ["M0_mse", "M1_rel", "M2_reldir"]
-    labels_a = ["MSE 基线", "RelMSE 能量归一化", "RelDir（RelMSE+方向项）"]
-    colors_a = ["#6E7B8B", "#2B6CB0", "#C53030"]
+    labels_a = ["MSE（本发明）", "RelMSE", "RelDir"]
+    colors_a = ["#1B6CA8", "#E69F00", "#C53030"]
 
-    fig = plt.figure(figsize=(14.0, 9.6))
-    gs = fig.add_gridspec(2, 2, hspace=0.38, wspace=0.24)
+    fig = plt.figure(figsize=(9.2, 7.6), dpi=300)
+    gs = fig.add_gridspec(2, 2, hspace=0.46, wspace=0.30)
     ax1 = fig.add_subplot(gs[0, 0])
     sc = pv.SCENE_NAMES
     x, w = np.arange(len(sc)), 0.25
+    handles = []
     for i, (k, c) in enumerate(zip(order_a, colors_a)):
         vals = [A[k]["test_point"]["per_scene"][s]["rel"] for s in sc]
-        ax1.bar(x + (i - 1) * w, vals, width=w, color=c, label=labels_a[i])
+        bars = ax1.bar(x + (i - 1) * w, vals, width=w, color=c, label=labels_a[i])
+        handles.append(bars)
         for xi, v in zip(x + (i - 1) * w, vals):
-            ax1.text(xi, v + 0.012, f"{v:.3f}", ha="center", fontsize=7.4)
+            ax1.text(xi, v + 0.015, f"{v:.3f}", rotation=90, ha="center", va="bottom", fontsize=8.5)
     ax1.set_xticks(x)
-    ax1.set_xticklabels(["A 开环", "B 中间", "C 边缘", "D 失锁"], fontsize=9.5)
+    ax1.set_xticklabels(["A 开环", "B 中间", "C 边缘", "D 失锁"])
     ax1.set_ylabel("relRMSE（越低越好）")
-    ax1.set_ylim(0, max(0.85, max(A[k]["test_point"]["rel"] for k in order_a) * 1.5))
-    ax1.set_title("A. 独立测试集分场景预测相对误差", fontweight="bold")
-    ax1.legend(fontsize=8.2)
+    ax1.set_ylim(0, 0.90)
+    ax1.set_title("A. 独立测试集分场景 relRMSE", fontweight="bold", pad=8)
     ax1.grid(axis="y", ls=":", alpha=0.4)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
 
     ax2 = fig.add_subplot(gs[0, 1])
     amps = ["1", "2", "3", "4.5"]
     x = np.arange(len(amps))
     for i, (k, c) in enumerate(zip(order_a, colors_a)):
         vals = [100 * A[k]["perturbation_sweep"][a]["converged_rate"] for a in amps]
-        ax2.bar(x + (i - 1) * w, vals, width=w, color=c, label=labels_a[i])
+        ax2.bar(x + (i - 1) * w, vals, width=w, color=c)
         for xi, v in zip(x + (i - 1) * w, vals):
-            ax2.text(xi, v + 1.2, f"{v:.0f}", ha="center", fontsize=7.4)
+            txt = f"{v:.1f}" if abs(v - round(v)) > 1e-6 else f"{int(round(v))}"
+            ax2.text(xi, v + 1.5, txt, rotation=90, ha="center", va="bottom", fontsize=8.2)
     ax2.set_xticks(x)
     ax2.set_xticklabels([f"{a} rad" for a in amps])
-    ax2.set_ylim(0, 116)
-    ax2.set_xlabel("初始失锁扰动幅值（g=0.3，80 帧，40 条轨迹）")
+    ax2.set_ylim(0, 136)
     ax2.set_ylabel("闭环收敛率（%）")
-    ax2.set_title("B. 大扰动失锁下的闭环收敛率", fontweight="bold")
+    ax2.set_title("B. 失锁扰动闭环收敛率（g=0.3，80 帧）", fontweight="bold", pad=8)
     ax2.grid(axis="y", ls=":", alpha=0.4)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
 
     ax3 = fig.add_subplot(gs[1, 0])
     gains = ["0.3", "0.5", "0.7", "0.9"]
@@ -424,34 +433,43 @@ def make_figures(out, fig_dir):
     all_dc = [A[k]["closed_loop"][g]["dir_cos"] for k in order_a for g in gains]
     for i, (k, c) in enumerate(zip(order_a, colors_a)):
         vals = [A[k]["closed_loop"][g]["dir_cos"] for g in gains]
-        ax3.plot(x, vals, marker="o", lw=2.0, color=c, label=labels_a[i])
+        ax3.plot(x, vals, marker="o", ms=6, lw=2.3, color=c, label=labels_a[i])
         for xi, v in zip(x, vals):
-            ax3.annotate(f"{v:.3f}", (xi, v), textcoords="offset points",
-                         xytext=(0, 7 if i != 1 else -13), ha="center", fontsize=7.8, color=c)
+            dy = 8 if i == 0 else (-15 if i == 1 else -15)
+            ax3.annotate(f"{v:.2f}", (xi, v), textcoords="offset points",
+                         xytext=(0, dy), ha="center", fontsize=9, color=c)
     ax3.set_xticks(x)
-    ax3.set_xticklabels([f"g = {g}" for g in gains])
-    ax3.set_ylabel("闭环全程平均方向余弦")
-    ax3.set_ylim(min(all_dc) - 0.08, max(all_dc) + 0.07)
-    ax3.set_title("C. 不同环路增益下的预测方向稳定性（各 40 条轨迹）", fontweight="bold")
-    ax3.legend(fontsize=8.2, loc="lower left")
+    ax3.set_xticklabels([f"g={g}" for g in gains])
+    ax3.set_ylabel("闭环平均方向余弦")
+    ax3.set_ylim(0.27, 1.00)
+    ax3.set_title("C. 不同环路增益下的方向余弦", fontweight="bold", pad=8)
+    ax3.legend(loc="lower left", fontsize=9.5)
     ax3.grid(ls=":", alpha=0.4)
+    ax3.spines["top"].set_visible(False)
+    ax3.spines["right"].set_visible(False)
 
     ax4 = fig.add_subplot(gs[1, 1])
     for k, c, lb in zip(order_a, colors_a, labels_a):
         cur = np.array(A[k]["perturbation_sweep"]["4.5"]["mean_curve"])
-        ax4.plot(np.arange(len(cur)), cur, lw=2.0, color=c, label=lb)
-    ax4.axhline(0.20, color="black", ls="--", lw=1.0, label="恢复阈值 0.20λ")
+        ax4.plot(np.arange(len(cur)), cur, lw=2.3, color=c, label=lb)
+    ax4.axhline(0.20, color="black", ls="--", lw=1.3, label="恢复参考 0.20λ")
     ax4.set_yscale("log")
-    ax4.set_xlabel("闭环帧数（初始扰动 4.5 rad，g=0.3）")
+    ax4.set_xlabel("闭环帧数（初始扰动 4.5 rad）")
     ax4.set_ylabel("平均残余波前 RMS（λ，对数轴）")
-    ax4.set_title("D. 4.5 rad 大扰动后的残余波前衰减曲线", fontweight="bold")
-    ax4.legend(fontsize=8.2)
+    ax4.set_title("D. 4.5 rad 扰动后平均残余衰减", fontweight="bold", pad=8)
+    ax4.set_ylim(top=22)
+    ax4.legend(loc="upper right", fontsize=9.5)
     ax4.grid(ls=":", alpha=0.4, which="both")
+    ax4.spines["top"].set_visible(False)
+    ax4.spines["right"].set_visible(False)
 
-    fig.suptitle("能量归一化方向一致性损失与抗发散闭环性能消融（点目标，3000 帧训练，20 epoch）",
-                 fontsize=13.5, fontweight="bold")
-    fig.savefig(os.path.join(fig_dir, "fig14_direction_loss.png"), dpi=150, facecolor="white",
-                bbox_inches="tight", pad_inches=0.14)
+    # 顶部统一图例（前 3 项为损失函数），避免遮挡柱状图
+    hnd, lbls = ax1.get_legend_handles_labels()
+    fig.legend(hnd, lbls, loc="upper center", ncol=3, frameon=False,
+               bbox_to_anchor=(0.5, 0.985), fontsize=10.5)
+    fig.subplots_adjust(top=0.88, bottom=0.09, left=0.09, right=0.98)
+    fig.savefig(os.path.join(fig_dir, "fig14_direction_loss.png"), dpi=300, facecolor="white",
+                bbox_inches="tight", pad_inches=0.10)
     plt.close(fig)
 
     # ---------------- 图 15 ----------------

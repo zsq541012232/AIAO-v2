@@ -75,106 +75,109 @@ def eval_all(model, sim, ds, device):
 
 def make_figure(all_results, fig_path):
     setup_cjk_font()
-    names = [g[1] for g in RATIO_GROUPS] + [OPEN_ONLY[1]]
+    plt.rcParams.update({
+        "font.size": 10.5, "axes.labelsize": 11, "axes.titlesize": 12,
+        "xtick.labelsize": 10, "ytick.labelsize": 10, "legend.fontsize": 9.5,
+    })
     keys = [g[0] for g in RATIO_GROUPS] + [OPEN_ONLY[0]]
+    xlabels = ["R1", "R2", "R3", "R4", "开环\n对照"]
     mcolors = ["#1B6CA8", "#4CAF7D", "#E69F00", "#7B5EA7", "#C94C4C"]
-    scene_colors = [pv_c for pv_c in ("#1B6CA8", "#4CAF7D", "#E69F00", "#C94C4C")]
+    scene_colors = ["#1B6CA8", "#4CAF7D", "#E69F00", "#C94C4C"]
+    short_scene = ["开环 A", "中间 B", "边缘 C", "失锁 D"]
 
-    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
+    fig, axes = plt.subplots(2, 2, figsize=(9.2, 7.6), dpi=300)
 
-    # A: 四场景配比（100% 水平堆叠条）
+    # A: 配比堆叠条
     ax = axes[0][0]
-    y = np.arange(len(names))[::-1]
-    left = np.zeros(len(names))
+    y = np.arange(len(keys))[::-1]
+    left = np.zeros(len(keys))
     for si, s in enumerate(pv.SCENE_NAMES):
         vals = np.array([100.0 * (all_results[k]["weights"][s]) for k in keys])
         ax.barh(y, vals, left=left, color=scene_colors[si], height=0.62,
-                label=SCENES_ZH[s], edgecolor="white", lw=0.8)
+                label=short_scene[si], edgecolor="white", lw=0.8)
         for yi, v, lf in zip(y, vals, left):
-            if v >= 9:
-                ax.text(lf + v / 2, yi, f"{v:g}%", ha="center", va="center",
-                        color="white", fontsize=8.8, fontweight="bold")
+            if v >= 12:
+                ax.text(lf + v / 2, yi, f"{v:g}", ha="center", va="center",
+                        color="white", fontsize=9.5, fontweight="bold")
         left += vals
     ax.set_yticks(y)
-    ax.set_yticklabels(names, fontsize=9.2)
+    ax.set_yticklabels(xlabels, fontsize=10)
     ax.set_xlim(0, 100)
-    ax.set_xlabel("采样概率（%）", fontsize=10)
-    ax.set_title("A. 各组四场景采样概率设置", fontsize=11.5, fontweight="bold")
-    ax.legend(fontsize=8.2, ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.17))
+    ax.set_xlabel("采样概率（%）")
+    ax.set_title("A. 各组四场景采样概率（%）", fontweight="bold", pad=8)
+    ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.21), columnspacing=0.9, handlelength=1.1)
 
-    # B: 独立测试集整体 relRMSE 与方向余弦（统一左轴双组柱，避免双轴视觉混淆）
+    # B: relRMSE 与方向余弦
     ax = axes[0][1]
-    x = np.arange(len(names))
+    x = np.arange(len(keys))
     w = 0.36
     rels = [all_results[k]["test_point"]["rel"] for k in keys]
     coss = [all_results[k]["test_point"]["cos"] for k in keys]
-    b1 = ax.bar(x - w / 2 - 0.01, rels, width=w, color=mcolors, alpha=0.92, label="relRMSE（越低越好）")
-    b2 = ax.bar(x + w / 2 + 0.01, coss, width=w, color=mcolors, alpha=0.42, hatch="//",
-                edgecolor="#555555", label="方向余弦 cos（越高越好）")
-    ax.set_ylabel("指标数值", fontsize=10)
-    ax.set_ylim(0, 1.22)
+    b1 = ax.bar(x - w / 2 - 0.01, rels, width=w, color=mcolors, alpha=0.95, label="relRMSE")
+    b2 = ax.bar(x + w / 2 + 0.01, coss, width=w, color=mcolors, alpha=0.40, hatch="//",
+                edgecolor="#444444", label="方向余弦 cos")
+    ax.set_ylabel("指标数值")
+    ax.set_ylim(0, 1.38)
     ax.set_xticks(x)
-    ax.set_xticklabels(["R1", "R2", "R3", "R4", "开环对照"], fontsize=9.2)
-    for b, v in zip(b1, rels):
-        ax.text(b.get_x() + b.get_width() / 2, v + 0.015, f"{v:.3f}", ha="center", fontsize=8.2)
-    for b, v in zip(b2, coss):
-        ax.text(b.get_x() + b.get_width() / 2, v + 0.015, f"{v:.3f}", ha="center", fontsize=8.2, color="#333333")
-    ax.set_title("B. 独立压力测试集整体预测精度（600 帧）", fontsize=11.5, fontweight="bold")
-    ax.legend(fontsize=8.6, loc="upper right", ncol=1)
+    ax.set_xticklabels(xlabels, fontsize=10)
+    for b, v in zip(list(b1) + list(b2), rels + coss):
+        ax.text(b.get_x() + b.get_width() / 2, v + 0.02, f"{v:.3f}", rotation=90,
+                ha="center", va="bottom", fontsize=8.5)
+    ax.set_title("B. 独立测试集预测精度（600 帧）", fontweight="bold", pad=8)
+    ax.legend(loc="upper left", fontsize=9.5, framealpha=0.95)
     ax.grid(axis="y", ls=":", alpha=0.4)
 
-    # C: 常规闭环不同环路增益下的收敛率（按模型分组的并列柱状图）
+    # C: 常规闭环收敛率
     ax = axes[1][0]
     gs = [f"{g:g}" for g in GAINS]
     gcolors = ["#1B6CA8", "#4CAF7D", "#E69F00"]
-    x = np.arange(len(names))
+    x = np.arange(len(keys))
     w = 0.25
     for gi, (gk, c) in enumerate(zip(gs, gcolors)):
         ys = [100.0 * all_results[k]["closed_loop"][gk]["converged_rate"] for k in keys]
         bars = ax.bar(x + (gi - 1) * (w + 0.02), ys, width=w, color=c, edgecolor="white",
-                      lw=0.5, label=f"g = {gk}")
+                      lw=0.5, label=f"g={gk}")
         for b, v in zip(bars, ys):
-            ax.text(b.get_x() + b.get_width() / 2, v + 1.5, f"{v:.0f}", ha="center", fontsize=7.8)
-    ax.set_ylim(0, 120)
+            ax.text(b.get_x() + b.get_width() / 2, v + 2.0, f"{v:.0f}", rotation=90,
+                    ha="center", va="bottom", fontsize=8.5)
+    ax.set_ylim(0, 150)
     ax.set_xticks(x)
-    ax.set_xticklabels(["R1", "R2", "R3", "R4", "开环对照"], fontsize=9.2)
-    ax.set_xlabel("模型组别（20 条轨迹 × 60 帧）", fontsize=10)
-    ax.set_ylabel("闭环收敛率（%）", fontsize=10)
-    ax.set_title("C. 常规湍流闭环收敛率（三档环路增益，各组发散率均 0%）", fontsize=11.0, fontweight="bold")
+    ax.set_xticklabels(xlabels, fontsize=10)
+    ax.set_ylabel("闭环收敛率（%）")
+    ax.set_title("C. 常规闭环收敛率（发散率均 0%）", fontweight="bold", pad=8)
     ax.grid(axis="y", ls=":", alpha=0.4)
-    ax.legend(fontsize=8.5, loc="upper right", ncol=3)
+    ax.legend(loc="upper center", ncol=3, fontsize=9.5, columnspacing=0.8, handlelength=1.1)
 
-    # D: 初始失锁扰动扫描下的收敛率（按扰动幅值分组的并列柱状图）
+    # D: 失锁扰动恢复率
     ax = axes[1][1]
     amps = [f"{a:g}" for a in PERTURB_AMPS]
     x = np.arange(len(amps))
-    w = 0.16
+    w = 0.165
     for mi, (k, c) in enumerate(zip(keys, mcolors)):
         ys = [100.0 * all_results[k]["perturbation_sweep"][ak]["converged_rate"] for ak in amps]
-        short = "R1" if mi == 0 else ("R2" if mi == 1 else ("R3" if mi == 2 else ("R4" if mi == 3 else "开环对照")))
-        bars = ax.bar(x + (mi - 2) * (w + 0.012), ys, width=w, color=c, alpha=0.92 if mi == 0 else 0.85,
+        short = f"R{mi+1}" if mi < 4 else "开环"
+        bars = ax.bar(x + (mi - 2) * (w + 0.012), ys, width=w, color=c,
                       edgecolor="white", lw=0.4, label=short)
         for b, v in zip(bars, ys):
-            ax.text(b.get_x() + b.get_width() / 2, v + 1.2, f"{v:.0f}", ha="center", fontsize=6.8)
-    ax.set_ylim(0, 116)
+            ax.text(b.get_x() + b.get_width() / 2, v + 2.0, f"{v:.0f}", rotation=90,
+                    ha="center", va="bottom", fontsize=8.0)
+    ax.set_ylim(0, 152)
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{a} rad" for a in amps], fontsize=9.2)
-    ax.set_xlabel("初始失锁扰动幅值（g=0.3，80 帧）", fontsize=10)
-    ax.set_ylabel("闭环收敛率（%）", fontsize=10)
-    ax.set_title("D. 初始失锁 / 大扰动下的闭环恢复能力", fontsize=11.5, fontweight="bold")
+    ax.set_xticklabels([f"{a} rad" for a in amps], fontsize=10)
+    ax.set_ylabel("闭环收敛率（%）")
+    ax.set_title("D. 失锁扰动收敛率（g=0.3，80 帧）", fontweight="bold", pad=8)
     ax.grid(axis="y", ls=":", alpha=0.4)
-    ax.legend(fontsize=8.2, loc="upper right", ncol=5, columnspacing=0.8, handlelength=1.2)
+    ax.legend(loc="upper center", ncol=5, fontsize=9.2, columnspacing=0.9, handlelength=1.0)
 
     for row in axes:
         for ax in row:
             for sp in ("top", "right"):
                 ax.spines[sp].set_visible(False)
-    fig.suptitle("抗发散数据集四场景采样配比消融对照实验（点目标，3000 帧训练，20 epoch）",
-                 fontsize=13.5, fontweight="bold")
-    fig.tight_layout(rect=[0, 0.0, 1, 0.96])
-    fig.savefig(fig_path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12)
+    fig.tight_layout(h_pad=2.6, w_pad=1.8)
+    fig.savefig(fig_path, dpi=300, facecolor="white", bbox_inches="tight", pad_inches=0.10)
     plt.close(fig)
     print(">>> 图件已保存:", fig_path, flush=True)
+
 
 
 def write_tables(all_results, out_dir):
