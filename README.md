@@ -93,8 +93,11 @@ python -m unittest discover -s tests -v
 | `python analyze_transfer.py --report ...` | `python analyze.py transfer --report ...` |
 
 ```bash
-# 哈特曼 · 仿真数据
+# 哈特曼 · 仿真数据（默认 universal：六族广义相位分层均匀混合，覆盖湍流与变形镜等因素）
 python train_pretrain.py --task hartmann --data sim --n_train 1000 --epochs 20
+
+# 仅大气湍流相位（与历史纯湍流版本一致）
+python train_pretrain.py --task hartmann --data sim --phase_mode turbulence --n_train 1000 --epochs 20
 
 # 哈特曼 · 实测数据
 python train_pretrain.py --task hartmann --data real --data_dir ../dataset/hartmann --epochs 50
@@ -160,6 +163,82 @@ PSF 对 [B,2,256,256]
 截断半径取使点数恰好 148 的 `r² = 48.5`（对应 14×14 裁圆），再缩放到最外圈半径 0.90。
 **不是同心圆环。** 标签生成与网络采样共用 `models/hartmann_geometry.py`。
 
+### 广义相位仿真与均匀覆盖（`--data sim` 默认开启）
+
+只仿真 Kolmogorov 大气湍流时，相位分布局限在窄带低阶幂律谱内，模型容易把「PSF 对 → 斜率」
+学成湍流先验下的条件均值；一旦混入变形镜（DM）局部面形、执行器离散耦合、行程饱和或非湍流
+静态像差就会失配。为此 `datasets/simulate.py` 提供 `HartmannSimConfig` +
+`GeneralPhaseSimulator`，默认 `phase_mode="universal"` 直接扩展**净相位分布**（净相位经衍射
+产生在焦/离焦 PSF 对，同时对最终净相位求精确梯度得到斜率标签，因此「图像 ↔ 斜率」物理关系
+始终自洽，DM 影响与 NCPA 的净残余同样覆盖在内）。
+
+六族相位源（默认族间等权）：
+
+| 相位族 | 覆盖的物理形态 |
+|---|---|
+| `turbulence` | Kolmogorov 幂律 Zernike（谱指数 1.5~2.1、随机截止阶）与带限 Fourier 湍流各半 |
+| `dm_modal` | DM 模态响应：可控径向阶带宽 `n=2..dm_order`、增益不均、模态串扰、极性反接、死模态、驱动饱和削顶 |
+| `dm_influence` | DM 离散执行器高斯影响函数叠加：随机执行器密度/旋转/平移、耦合强度、空间相关/棋盘打印残差、非线性、DAC 量化与行程限幅 |
+| `ao_mix` | 大气 + 非理想 DM 校正 + NCPA 净残余（欠校正/过校正/反号校正、拟合残差、独立 DM 偏置、非共路像差） |
+| `freeform` | 非湍流自由相位：高斯随机场、含蓝谱的带通功率谱、稀疏/丢模态高阶 Zernike（随机旋转）、随机方向余弦波叠加 |
+| `localized` | 局部面形缺陷：1~12 个椭圆高斯凹凸（随机/成团位置、宽度、正负号），可叠加少量湍流背景 |
+
+「尽可能均匀」在高维相位空间的可执行口径（不做有限阶 Zernike 标签近似）：
+
+1. **族间精确配额**：按最大余数法把样本数精确分配到各族并随机打散，不会出现某族被抽样运气挤占。
+2. **族内拉丁超立方（LHS）分层**：每族的超参数（空间带宽、DM 格距/耦合/饱和/量化参数等）与
+   模态/执行器系数分别做**独立、非重叠列切片**的 LHS 分层，保证每个参数维度的一维边际分布
+   在分箱上严格均匀，避免纯随机抽样 clustering。
+3. **幅值分层**：矢量斜率 RMS 一部分线性均匀（`slope_rms_range=(0.4,16.0)`，覆盖旧湍流典型的
+   ~6.4~11），一部分对数均匀（`log_amp_fraction=0.35`，下限 `log_slope_rms_min=0.15`），
+   同时覆盖接近零残余的小信号与大像差信号，最后精确缩放到目标斜率 RMS（并受
+   `max_phase_rms_waves` 安全上限约束）。
+4. **限制在子孔径可分辨频带**：Fourier/局部宽度上限不超过子孔径 Nyquist 频带的 95%，避免
+   「斜率子孔径平均相互抵消、PSF 却满是高频杂斑」的不可辨识映射；所有样本**精确扣除公共 tilt
+   与 piston**（质心归中后公共 tilt 本就不在图像中），使映射在可观测空间内尽量单值。
+5. **严格标签同源**：`slopes` 直接由最终送入衍射 FFT 的净相位做中心差分梯度并在各子孔径掩膜内
+   平均（与 `slopes_from_phase` 完全一致），保留全部非 Zernike 高频/局部信息。返回的 `coefs`
+   仅为该斜率在 `n<=7` Zernike 梯度基上的最小二乘投影，供既有 `wavefront_rms` 指标与绘图使用。
+
+训练与相机域随机化：
+
+- **训练集逐 epoch 在线重分层**：`OnlineHartmannSimDataset` 只保存 MB 级参数计划，配合
+  `training/pretrain.py` 每轮 `set_epoch(ep)` 重新生成 LHS 计划与噪声流，样本不跨 epoch 重复，
+  也不占用全量图像内存；`persistent_workers=False` 下 `num_workers>0` 多进程同样生效。
+- **验证/测试集固定**：分别用 `seed+77` / `seed+99` 预生成一次，保证跨 epoch 选优指标可比；
+  验证/测试与训练使用同一 `HartmannSimConfig`。checkpoint 的 `meta["sim_config"]` 保存完整
+  配置，`test.py` 与 `analyze.py hartmann` 默认精确复现训练时的仿真分布。
+- **分族指标**：训练日志与 `evaluate_loader` 额外输出 `val_rel_<族>` / `val_cos_<族>` 与
+  `worst_src_rel`（跨族最差相对误差）；`test.py` 报告按族列出 relRMSE/cos 与跨族最差值。
+- **相机与预处理域随机化**：离焦量抖动（`defocus_jitter`）、通道独立模糊/曝光/背景梯度、读出
+  噪声 + 泊松散粒噪声、在焦/离焦独立机械漂移、质心归中（与 `center_psf` 同公式）及亚像素归中
+  残差（`center_residual_px`）。网络结构与部署端 `center_psf` 契约完全不变。
+
+常用配置示例（`--sim_set` 可重复传入，字段名见 `HartmannSimConfig`）：
+
+```bash
+# 默认六族等权 + 在线逐 epoch 新样本（推荐预训练）
+python train_pretrain.py --task hartmann --data sim --epochs 50 --n_train 1000
+
+# 自定义族配比（完整配比，未列出的族权重为 0）与斜率幅值范围；固定训练集（关闭在线重采样）
+python train_pretrain.py --task hartmann --data sim \
+    --sim_set 'source_weights={"turbulence":2,"dm_modal":2,"dm_influence":2,"ao_mix":2}' \
+    --sim_set 'slope_rms_range=[1.0,20.0]' --sim_set 'online_train=false'
+
+# 旧版纯大气湍流路径：无 --sim_set 覆盖时与历史 make_simulated_dataset 逐位一致；
+# 训练与测试保存/沿用同一配置（旧 checkpoint 用 test.py / analyze.py 评估时自动回到旧湍流测试池）
+python train_pretrain.py --task hartmann --data sim --phase_mode turbulence
+python test.py --task hartmann --data sim --weights <ckpt.pth>
+python analyze.py hartmann --weights <ckpt.pth>            # 可另加 --phase_mode turbulence 做跨分布压力测试
+```
+
+Python 侧接口：`make_simulated_dataset(n, sim_config=..., source_weights=...)`（离线固定集）、
+`GeneralPhaseSimulator(cfg).simulate_phases(source, n)` / `slopes_from_phase(phi_full)`、
+`OnlineHartmannSimDataset(n, cfg=...)`（在线数据集），均从 `datasets` 包导出。
+`phase_mode="turbulence"` 表示纯湍流分布（默认离线走旧生成函数；若显式开启 `online_train=true`
+则在线按湍流 Zernike 分布逐 epoch 生成）。`--sim_set` 与旧 CLI 参数（`--extent/--noise/--defocus/
+--wavefront/--center_thr/--no_shift/--no_center`）同时给出时，显式传入的旧 CLI 参数优先。
+
 ---
 
 ## 数据格式
@@ -218,12 +297,13 @@ PSF 对 [B,2,256,256]
 实现见 `datasets/hartmann.py` 的 `centroid_xy` / `center_psf` 与
 `deploy/tensorrt_infer.cpp` 的 `preprocess()`，**两端逐式对应，不要单方面改一侧**。
 部署端为纯 CPU、纯 STL（无 OpenCV），重采样与 `/255` 融合在同一个循环里。
-仿真数据（`--data sim`）同样归中：`make_simulated_dataset(center=True, center_thr=0.05)`
-在加噪后调用同一个 `center_psf`，顺序与实测一致（读图后归中，噪声已在图里），
-训练 / 测试脚本的 `--no_center` / `--center_thr` 对 sim 与 real 同时生效。
-仿真波前**不含 tilt（n=1）**：`datasets/simulate.py` 在 Kolmogorov 权重归一化后把 n=1
-置零，输入 PSF 与斜率标签都不含倾斜（其余模态幅度不变），随机平移只模拟机械漂移——
-这样无论归中与否，输入与标签的口径都一致。
+仿真数据（`--data sim`）同样在加噪后做归中（`center=True, center_thr=0.05`）：旧纯湍流路径
+直接调用同一个 `center_psf`，`universal` 路径使用同阈值质心公式与双线性抽头补零规则的批量实现
+`_center_psf_batch`，并额外模拟 `center_residual_px` 的亚像素归中残差，顺序与实测一致
+（先加噪、后归中）；训练 / 测试脚本的 `--no_center` / `--center_thr` 对 sim 与 real 同时生效。
+仿真波前默认**不含公共 tilt**：旧湍流路径在 Kolmogorov 权重归一化后把 n=1 置零，`universal`
+路径在最终相位上精确减去公共倾斜平面与活塞常数（`exclude_tilt=True`），输入 PSF 与斜率标签
+都不含倾斜，随机平移只模拟机械漂移——这样无论归中与否，输入与标签的口径都一致。
 
 ---
 

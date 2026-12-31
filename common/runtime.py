@@ -43,6 +43,21 @@ def parse_shack_sim_overrides(pairs):
     return out
 
 
+def parse_hartmann_sim_overrides(pairs):
+    """解析 PSF→斜率 `--sim_set`，校验字段属于 HartmannSimConfig 并把 list 还原为 tuple。"""
+    from dataclasses import fields
+    from datasets.simulate import HartmannSimConfig
+    names = {f.name for f in fields(HartmannSimConfig)}
+    defaults = HartmannSimConfig()
+    raw = parse_kv_overrides(pairs, allowed=names)
+    out = {}
+    for k, val in raw.items():
+        if isinstance(getattr(defaults, k), tuple) and isinstance(val, list):
+            val = tuple(val)
+        out[k] = val
+    return out
+
+
 def parse_img_scale(val, default="auto"):
     """解析 --img_scale（auto / none 或数值）。"""
     if val is None:

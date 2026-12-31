@@ -39,7 +39,8 @@ from metrics.wavefront import ZernikeSlopeBasis, slope_metrics
 from metrics.viz import setup_cjk_font, hartmann_statistical_figures
 from models.hartmann_geometry import build_circular_subap_coords
 
-from common import load_model_from_checkpoint, parse_img_scale, infer_batches, save_json
+from common import (load_model_from_checkpoint, parse_hartmann_sim_overrides,
+                    parse_img_scale, infer_batches, save_json)
 
 
 def add_hartmann_analysis_args(p):
@@ -59,8 +60,13 @@ def add_hartmann_analysis_args(p):
     p.add_argument("--defocus", type=float, default=None, help="离焦相位幅值（默认沿用训练 4.0）")
     p.add_argument("--noise", type=float, default=None, help="PSF 探测器噪声 std（默认沿用训练）")
     p.add_argument("--wavefront", type=float, default=None, help="入射非 tilt 波前 RMS（λ，默认沿用训练 0.4）")
+    p.add_argument("--center_thr", type=float, default=None, help="质心归中阈值比例（默认沿用训练 0.05）")
     p.add_argument("--no_center", action="store_true", help="仿真测试关闭光斑质心归中（测漂移鲁棒性）")
     p.add_argument("--no_shift", action="store_true", help="仿真测试关闭随机机械平移")
+    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default=None,
+                   help="仿真相位分布：默认沿用权重 checkpoint 配置（旧 checkpoint 默认 turbulence）")
+    p.add_argument("--sim_set", action="append", default=[],
+                   help="覆盖 HartmannSimConfig 字段，如 slope_rms_range='[0.4,16.0]'（可重复）")
     p.add_argument("--seed", type=int, default=2026, help="独立测试仿真随机种子（默认与训练 seed 错开）")
     p.add_argument("--no_zh", action="store_true", help="强制英文图注（默认自动检测中文字体）")
     p.add_argument("--dpi", type=int, default=170)
@@ -83,7 +89,8 @@ def run_hartmann_analysis(args):
     noise_std = float(args.noise if args.noise is not None else meta_ck.get("noise_std", sa.get("noise", 0.002)))
     wavefront = float(args.wavefront if args.wavefront is not None else sa.get("wavefront", 0.4))
     center = bool(meta_ck.get("center", not sa.get("no_center", False))) and not args.no_center
-    center_thr = float(meta_ck.get("center_thr", sa.get("center_thr", 0.05)))
+    center_thr = float(args.center_thr if args.center_thr is not None
+                       else meta_ck.get("center_thr", sa.get("center_thr", 0.05)))
     shift = bool(meta_ck.get("shift", not sa.get("no_shift", False))) and not args.no_shift
     prefixes = tuple(x for x in (args.prefixes or sa.get("prefixes") or "IFimg,DFimg").split(",") if x)
     img_scale = parse_img_scale(args.img_scale, meta_ck.get("img_scale", sa.get("img_scale") or 255.0))
@@ -97,15 +104,51 @@ def run_hartmann_analysis(args):
         coords, n_max=7, image_size=image_size, extent=extent, sub_radius=sub_radius)
 
     true_coefs = None
+    sources_pool = None
+    pm_used = None
     if args.data == "sim":
-        X, Y, C, _meta_sim = make_simulated_dataset(
-            max(int(args.num_pool), 1), image_size=image_size, seed=int(args.seed),
-            extent=extent, d_over_r0=float(sa.get("d_over_r0", 3.0)), defocus=defocus,
-            noise_std=noise_std, wavefront_rms_waves=wavefront, shift=shift,
-            center=center, center_thr=center_thr, num_subap=num_subap)
+        saved_sc = meta_ck.get("sim_config") if isinstance(meta_ck, dict) else None
+        default_pm = ((saved_sc or {}).get("phase_mode")
+                      or sa.get("phase_mode")
+                      or ("turbulence" if "sim_config" not in meta_ck and "phase_mode" not in sa else "universal"))
+        pm = args.phase_mode or default_pm
+        pm_used = pm
+        n_pool = max(int(args.num_pool), 1)
+        if pm == "turbulence":
+            # 纯湍流走旧版生成函数（不经过 sim_config 分支），保证与旧模型测试池逐位一致
+            sim_ov_t = parse_hartmann_sim_overrides(sa.get("sim_set") or [])
+            sim_ov_t.update(parse_hartmann_sim_overrides(args.sim_set))
+            leg_kw = dict(image_size=image_size, extent=extent, defocus=defocus,
+                          noise_std=noise_std, wavefront_rms_waves=wavefront,
+                          shift=shift, center=center, center_thr=center_thr,
+                          num_subap=num_subap)
+            for k in tuple(leg_kw):
+                if k in sim_ov_t:
+                    leg_kw[k] = sim_ov_t[k]
+            X, Y, C, meta_sim = make_simulated_dataset(
+                n_pool, seed=int(args.seed), phase_mode="turbulence", **leg_kw)
+        else:
+            sim_ov = dict(saved_sc) if isinstance(saved_sc, dict) else \
+                parse_hartmann_sim_overrides(sa.get("sim_set") or [])
+            sim_ov["phase_mode"] = pm
+            for k, v in (("extent", args.extent), ("defocus", args.defocus),
+                         ("noise_std", args.noise), ("wavefront_rms_waves", args.wavefront),
+                         ("center_thr", args.center_thr if args.center_thr is not None else None)):
+                if v is not None:
+                    sim_ov[k] = v
+            if args.no_shift:
+                sim_ov["shift"] = False
+            if args.no_center:
+                sim_ov["center"] = False
+            sim_ov["image_size"] = image_size
+            sim_ov["num_subap"] = num_subap
+            sim_ov.update(parse_hartmann_sim_overrides(args.sim_set))
+            X, Y, C, meta_sim = make_simulated_dataset(
+                n_pool, seed=int(args.seed), sim_config=sim_ov)
+            sources_pool = meta_sim.get("sources")
         I = X.numpy().astype(np.float32)            # [B, C, H, W]
         T = Y.numpy().astype(np.float32)            # [B, 2N]
-        true_coefs = C.numpy().astype(np.float32)   # [B, K] 真值 Zernike 系数（λ）
+        true_coefs = C.numpy().astype(np.float32)   # [B, K] 真值斜率投影的 n<=7 Zernike 系数
     else:
         if not args.data_dir or not os.path.isdir(args.data_dir):
             raise ValueError("data=real 需要通过 --data_dir 指定 PSF 数据目录（含 HSSlop*.txt）")
@@ -127,6 +170,16 @@ def run_hartmann_analysis(args):
     summary_stat = hartmann_statistical_figures(
         P, T, I, coords, basis, args.out_dir, true_coefs=true_coefs,
         zh=zh, dpi=args.dpi, num_show=max(1, args.num_show))
+    if sources_pool is not None and len(sources_pool) == len(T):
+        src_arr = np.asarray(sources_pool)
+        per_src = {}
+        for sname in sorted(set(src_arr.tolist())):
+            m = src_arr == sname
+            r_s, c_s = slope_metrics(P[m], T[m])
+            per_src[str(sname)] = dict(n=int(m.sum()), rel_rmse=r_s, cos=c_s)
+        summary_stat["per_source"] = per_src
+        if per_src:
+            summary_stat["worst_src_rel"] = max(v["rel_rmse"] for v in per_src.values())
 
     summary = {
         "task": "hartmann（PSF 对在焦/离焦图像 → 无强闪烁哈特曼子孔径斜率）",
@@ -135,11 +188,13 @@ def run_hartmann_analysis(args):
         "data_mode": args.data,
         "num_test_samples": int(len(P)),
         "num_subap": int(num_subap),
-        "sim_config": dict(image_size=image_size, extent=extent, defocus=defocus,
+        "sim_config": dict(phase_mode=pm_used, image_size=image_size, extent=extent, defocus=defocus,
                            noise_std=noise_std, wavefront=wavefront, center=center,
                            shift=shift, center_thr=center_thr, seed=int(args.seed)),
         "metrics": summary_stat,
-        "reference_wavefront": ("仿真真值 Zernike 系数 coefs" if true_coefs is not None
+        "reference_wavefront": (("真值子孔径斜率最小二乘投影到 n<=7 Zernike 基的系数（非 Zernike 残差保留在斜率标签中）"
+                                 if pm_used == "universal" else "仿真真值 Zernike 系数 coefs")
+                                if true_coefs is not None
                                 else "标签斜率经 ZernikeSlopeBasis 最小二乘拟合的参考系数"),
     }
     save_json(os.path.join(args.out_dir, "hartmann_analysis_summary.json"), summary)

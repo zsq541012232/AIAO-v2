@@ -49,8 +49,12 @@ def compute_supervised_loss(criterion, out, targets, extra):
 
 
 @torch.no_grad()
-def evaluate_loader(net, loader, criterion, device, task, basis=None, coefs=None):
-    """在验证/测试 DataLoader 上评估，返回 (指标 dict, 预测 numpy, 真值 numpy)。"""
+def evaluate_loader(net, loader, criterion, device, task, basis=None, coefs=None, groups=None):
+    """在验证/测试 DataLoader 上评估，返回 (指标 dict, 预测 numpy, 真值 numpy)。
+
+    `groups`（可选）：逐样本分组标签（如仿真相位族 `sources_val`），提供时额外输出
+    `rel_<group>` / `cos_<group>` 与跨组最差值 `worst_src_rel`。
+    """
     net.eval()
     tot, nb = 0.0, 0
     comp_tot = {}
@@ -88,6 +92,19 @@ def evaluate_loader(net, loader, criterion, device, task, basis=None, coefs=None
     if task == "hartmann":
         rel, cos = slope_metrics(P, T)
         res.update(rel=rel, cos=cos)
+        if groups is not None and len(groups) == len(T):
+            g_arr = np.asarray(groups)
+            src_rels = []
+            for g in sorted(set(g_arr.tolist())):
+                m = g_arr == g
+                if m.any():
+                    r_g, c_g = slope_metrics(P[m], T[m])
+                    key = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(g))
+                    res[f"rel_{key}"] = r_g
+                    res[f"cos_{key}"] = c_g
+                    src_rels.append(r_g)
+            if src_rels:
+                res["worst_src_rel"] = float(max(src_rels))
         if basis is not None and coefs is not None and len(coefs) == len(P):
             total, per = wavefront_rms(P, coefs, basis)
             bd = mode_breakdown(per, basis.mode_n)

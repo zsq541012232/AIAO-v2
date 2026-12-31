@@ -13,8 +13,10 @@ from .hartmann import (HartmannDataset, HartmannSimDataset, ZernikeLabeledSlopeD
                        load_zernike_vector_full,
                        split_dataset as split_hartmann_dataset,
                        split_real_label_indices)
-from .simulate import (TurbulencePhaseScreen, compute_slope_labels,
-                       make_simulated_dataset)
+from .simulate import (GeneralPhaseSimulator, HartmannSimConfig,
+                       OnlineHartmannSimDataset, PHASE_SOURCE_NAMES,
+                       TurbulencePhaseScreen, build_hartmann_sim_config,
+                       compute_slope_labels, make_simulated_dataset)
 from .zernike import (Log1pTransform, ZernikeDataset,
                       get_indices_from_dir as get_zernike_indices,
                       load_zernike_coeffs, split_dataset as split_zernike_dataset)
@@ -81,22 +83,69 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
 
     if task == "hartmann":
         if data == "sim":
+            from dataclasses import asdict
             n_train = kwargs.pop("n_train", 1000)
             n_val = kwargs.pop("n_val", 120)
             n_test = kwargs.pop("n_test", 120)
-            sim_kw = {k: v for k, v in kwargs.items()
-                      if k in ("image_size", "extent", "d_over_r0", "defocus",
-                               "noise_std", "wavefront_rms_waves", "shift",
-                               "center", "center_thr", "num_subap")}
-            Xtr, Ytr, _, meta = make_simulated_dataset(n_train, seed=seed, **sim_kw)
-            Xva, Yva, coefs_va, _ = make_simulated_dataset(n_val, seed=seed + 77, **sim_kw)
-            Xte, Yte, coefs_te, _ = make_simulated_dataset(n_test, seed=seed + 99, **sim_kw)
-            # 真值 Zernike 系数仅用于评估（网络前向不经过 Zernike）
-            meta["coefs_val"] = coefs_va
+            eval_only = bool(kwargs.pop("eval_only", False))
+            sim_override = kwargs.pop("sim_config", None)
+            source_weights = kwargs.pop("source_weights", None)
+            legacy_keys = ("image_size", "extent", "d_over_r0", "defocus", "noise_std",
+                           "wavefront_rms_waves", "shift", "center", "center_thr",
+                           "num_subap", "phase_mode")
+            base_kw = {k: kwargs[k] for k in legacy_keys
+                       if k in kwargs and kwargs[k] is not None}
+            cfg = build_hartmann_sim_config(base=base_kw, overrides=sim_override)
+            # 结构参数与模型/部署输入保持一致（不被 sim_config 中的同名字段意外改乱）
+            if "image_size" in kwargs and kwargs["image_size"] is not None:
+                cfg.image_size = int(kwargs["image_size"])
+            if "num_subap" in kwargs and kwargs["num_subap"] is not None:
+                cfg.num_subap = int(kwargs["num_subap"])
+
+            # 纯湍流模式直接走旧版固定集生成函数（无 sim_config 透传），保证与历史版本逐位一致；
+            # universal 模式验证/测试固定预生成（同种子同配置，选优指标跨 epoch 可比）。
+            def _make_fixed(n, s):
+                if cfg.phase_mode == "turbulence" and source_weights is None:
+                    leg_kw = dict(
+                        image_size=cfg.image_size, extent=cfg.extent, d_over_r0=cfg.d_over_r0,
+                        defocus=cfg.defocus, noise_std=cfg.noise_std,
+                        wavefront_rms_waves=cfg.wavefront_rms_waves, shift=cfg.shift,
+                        center=cfg.center, center_thr=cfg.center_thr, num_subap=cfg.num_subap,
+                        phase_mode="turbulence")
+                    return make_simulated_dataset(n, seed=s, **leg_kw)
+                return make_simulated_dataset(
+                    n, seed=s, sim_config=cfg, source_weights=source_weights)
+
+            Xte, Yte, coefs_te, meta_te = _make_fixed(n_test, seed + 99)
+            meta = dict(meta_te)
             meta["coefs_test"] = coefs_te
-            sets = [HartmannSimDataset(Xtr, Ytr),
-                    HartmannSimDataset(Xva, Yva),
-                    HartmannSimDataset(Xte, Yte)]
+            meta["sources_test"] = meta_te["sources"] if cfg.phase_mode != "turbulence" else None
+            meta["slope_rms_test"] = meta_te["slope_rms"]
+            meta["sim_config"] = asdict(cfg)
+            meta["phase_mode"] = cfg.phase_mode
+            meta["train_online"] = bool(cfg.online_train and not eval_only)
+            meta["train_source_weights"] = meta_te["source_weights"]
+            meta["source_names"] = list(PHASE_SOURCE_NAMES)
+
+            if eval_only:
+                te_ds = HartmannSimDataset(Xte, Yte)
+                te_loader = DataLoader(te_ds, batch_size=batch_size, shuffle=False,
+                                       num_workers=num_workers, pin_memory=True, drop_last=False)
+                return te_loader, te_loader, te_loader, meta
+
+            Xva, Yva, coefs_va, meta_va = _make_fixed(n_val, seed + 77)
+            meta["coefs_val"] = coefs_va
+            meta["sources_val"] = meta_va["sources"] if cfg.phase_mode != "turbulence" else None
+            meta["slope_rms_val"] = meta_va["slope_rms"]
+
+            if cfg.online_train:
+                ds_tr = OnlineHartmannSimDataset(
+                    n_train, cfg=cfg, seed=seed, source_weights=source_weights)
+            else:
+                Xtr, Ytr, _, meta_tr = _make_fixed(n_train, seed)
+                ds_tr = HartmannSimDataset(Xtr, Ytr)
+                meta["train_source_counts"] = meta_tr["source_counts"]
+            sets = [ds_tr, HartmannSimDataset(Xva, Yva), HartmannSimDataset(Xte, Yte)]
         else:
             if not data_dir:
                 raise ValueError("data='real' 需要提供 data_dir")
@@ -362,6 +411,8 @@ __all__ = [
     "ZernikeDataset", "Log1pTransform",
     "load_zernike_coeffs", "split_zernike_dataset", "split_hartmann_dataset",
     "TurbulencePhaseScreen", "make_simulated_dataset", "compute_slope_labels",
+    "HartmannSimConfig", "GeneralPhaseSimulator", "OnlineHartmannSimDataset",
+    "PHASE_SOURCE_NAMES", "build_hartmann_sim_config",
     "ShackSimDataset", "ShackCachedDataset", "ShackRealDataset",
     "ShackPairedRealDataset", "ShackSimConfig", "simulate_sample", "get_optics",
     "calibrate_real_shack", "generate_cache", "read_gray_scaled",

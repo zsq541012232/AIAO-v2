@@ -16,8 +16,8 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-from common import (explicit_cli, load_checkpoint, parse_img_scale,
-                    parse_kv_overrides, parse_shack_sim_overrides, save_json,
+from common import (explicit_cli, load_checkpoint, parse_hartmann_sim_overrides,
+                    parse_img_scale, parse_kv_overrides, parse_shack_sim_overrides, save_json,
                     seed_everything, unpack_batch)
 from datasets import build_dataloaders
 from datasets.ao_loop import (AOClosedLoopConfig, AOLoopSimulator, AOLoopTorchDataset)
@@ -87,7 +87,12 @@ def add_pretrain_args(p):
     p.add_argument("--n_val", type=int, default=None, help="默认 ao=360，其余=120")
     p.add_argument("--n_test", type=int, default=120)
     p.add_argument("--image_size", type=int, default=256)
-    p.add_argument("--sim_set", action="append", default=[])
+    p.add_argument("--sim_set", action="append", default=[],
+                   help="覆盖仿真配置字段：hartmann→HartmannSimConfig，shack→ShackSimConfig，"
+                        "如 --sim_set slope_rms_range='[0.4,16.0]'（可重复）")
+    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default="universal",
+                   help="hartmann 仿真相位分布：universal=湍流+变形镜+自由相位六族分层均匀（默认）；"
+                        "turbulence=纯大气湍流相位")
     p.add_argument("--img_scale", type=str, default=None)
     p.add_argument("--no_center", action="store_true")
     p.add_argument("--center_thr", type=float, default=0.05)
@@ -236,10 +241,26 @@ def build_task(args, init_weights=None):
         model_config = dict(num_subap=args.num_subap, base_ch=base_ch, in_channels=len(prefixes))
         net = build_model(model_name, **model_config)
         img_scale = parse_img_scale(args.img_scale, 255.0)
+        # --sim_set 优先于旧参数默认值；用户显式传入的旧 CLI flag 再覆盖 --sim_set。
+        sim_ov = parse_hartmann_sim_overrides(getattr(args, "sim_set", []) or [])
+        for flag, key, val in (("--extent", "extent", args.extent),
+                               ("--noise", "noise_std", args.noise),
+                               ("--defocus", "defocus", args.defocus),
+                               ("--wavefront", "wavefront_rms_waves", args.wavefront),
+                               ("--center_thr", "center_thr", args.center_thr)):
+            if explicit_cli(flag):
+                sim_ov[key] = val
+        if explicit_cli("--no_shift"):
+            sim_ov["shift"] = False
+        if explicit_cli("--no_center"):
+            sim_ov["center"] = False
+        if explicit_cli("--phase_mode") or "phase_mode" not in sim_ov:
+            sim_ov["phase_mode"] = getattr(args, "phase_mode", None) or "universal"
         kw = dict(extent=args.extent, noise_std=args.noise, defocus=args.defocus,
                   wavefront_rms_waves=args.wavefront, shift=not args.no_shift,
                   img_scale=img_scale, center=not args.no_center,
-                  center_thr=args.center_thr, num_subap=args.num_subap)
+                  center_thr=args.center_thr, num_subap=args.num_subap,
+                  phase_mode=sim_ov.get("phase_mode", "universal"), sim_config=sim_ov)
         loaders = build_dataloaders(
             "hartmann", data=args.data, data_dir=args.data_dir,
             batch_size=args.batch_size, num_workers=args.num_workers,
@@ -334,6 +355,9 @@ def run_supervised_training(args, mode="pretrain", l2sp_reg=None, l2sp_weight=0.
 
     for ep in range(args.epochs):
         t0 = time.time()
+        train_ds = getattr(train_loader, "dataset", None)
+        if hasattr(train_ds, "set_epoch"):
+            train_ds.set_epoch(ep)
         net.train()
         tot, nb = 0.0, 0
         train_comp = {}
@@ -362,7 +386,8 @@ def run_supervised_training(args, mode="pretrain", l2sp_reg=None, l2sp_weight=0.
         for k, v in train_comp.items():
             row[f"train_{k}"] = v / max(nb, 1)
         res, _, _ = evaluate_loader(net, val_loader, criterion, device, args.task,
-                                    basis, meta.get("coefs_val"))
+                                    basis, meta.get("coefs_val"),
+                                    groups=meta.get("sources_val"))
         row.update({f"val_{k}": v for k, v in res.items()})
         if select_metric not in res:
             raise KeyError(f"验证指标中没有 '{select_metric}'，可选: {sorted(res)}")
@@ -377,7 +402,8 @@ def run_supervised_training(args, mode="pretrain", l2sp_reg=None, l2sp_weight=0.
 
     tracker.load_best(net, device)
     res, P, T = evaluate_loader(net, test_loader, criterion, device, args.task,
-                                basis, meta.get("coefs_test"))
+                                basis, meta.get("coefs_test"),
+                                groups=meta.get("sources_test"))
     lines = ["=" * 60, f"测试结果（最优权重）  mode={mode}  task={args.task}  model={model_name}",
              "-" * 60]
     lines += [f"{k:<24} {v:.4f}" for k, v in res.items()]

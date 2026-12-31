@@ -17,7 +17,8 @@ import torch
 from tqdm import tqdm
 
 from common import (build_model_from_ckpt, explicit_cli, load_model_from_checkpoint,
-                    parse_img_scale, parse_shack_sim_overrides)
+                    parse_hartmann_sim_overrides, parse_img_scale,
+                    parse_shack_sim_overrides)
 from datasets import build_dataloaders
 from metrics import (ShackGeometry, ZernikeSlopeBasis, mode_breakdown,
                      shack_batch_stats, shack_unlabeled_stats, sign_error_ratio,
@@ -66,6 +67,8 @@ def add_test_args(p):
     p.add_argument("--no_shift", action="store_true")
     p.add_argument("--no_log", action="store_true")
     p.add_argument("--sim_set", action="append", default=[])
+    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default=None,
+                   help="hartmann 仿真相位分布（默认沿用训练 checkpoint 配置）")
     p.add_argument("--num_visualize", type=int, default=10)
     p.add_argument("--save_preds", choices=["auto", "always", "never"], default="auto")
     p.add_argument("--out_root", type=str, default=".")
@@ -225,6 +228,30 @@ def run_test(args):
             center=not (args.no_center or saved_args.get("no_center", False)),
             center_thr=_pick(args.center_thr, saved_args, "center_thr", 0.05),
         )
+        if args.task == "hartmann" and data_mode == "sim":
+            saved_sc = saved_meta.get("sim_config") if isinstance(saved_meta, dict) else None
+            if isinstance(saved_sc, dict):
+                default_pm = saved_sc.get("phase_mode") or "universal"
+                sim_ov = dict(saved_sc)
+            else:
+                # 旧 checkpoint（无 sim_config 与 phase_mode 记录）默认回到旧纯湍流测试池
+                default_pm = ("turbulence" if ckpt is not None else "universal")
+                sim_ov = parse_hartmann_sim_overrides(saved_args.get("sim_set", []) or [])
+            pm_saved = args.phase_mode or saved_args.get("phase_mode") or default_pm
+            sim_ov["phase_mode"] = pm_saved
+            for k_cli, v_cli in (("extent", args.extent), ("noise_std", args.noise),
+                                 ("defocus", args.defocus), ("wavefront_rms_waves", args.wavefront),
+                                 ("center_thr", args.center_thr)):
+                if v_cli is not None:
+                    sim_ov[k_cli] = v_cli
+            if args.no_shift:
+                sim_ov["shift"] = False
+            if args.no_center:
+                sim_ov["center"] = False
+            sim_ov.update(parse_hartmann_sim_overrides(args.sim_set))
+            kw["sim_config"] = sim_ov
+            kw["phase_mode"] = sim_ov.get("phase_mode", default_pm)
+            kw["eval_only"] = True
         data_dir = args.data_dir or saved_args.get("data_dir")
         _, _, test_loader, meta = build_dataloaders(
             args.task, data=data_mode, data_dir=data_dir,
@@ -307,6 +334,9 @@ def run_test(args):
     lines = ["=" * 62, f"评估报告  task={args.task}  model={model_name}",
              f"输入通道: {prefixes}", f"测试样本: {n}", "-" * 62]
     basis_h, coefs_h, coords_h = None, None, None
+    src_test = meta.get("sources_test") if isinstance(meta, dict) else None
+    if src_test is not None and len(src_test) != n:
+        src_test = None
     if args.task == "hartmann":
         from models.hartmann_geometry import build_circular_subap_coords
         num_sub_h = int(meta.get("num_subap") or model_cfg.get("num_subap") or P.shape[-1] // 2)
@@ -321,6 +351,19 @@ def run_test(args):
         lines += [f"斜率 relRMSE          {rel:.4f}",
                   f"斜率 cos              {cos:.4f}",
                   f"输出形状              {P.shape}  (展平 [x0,y0,x1,y1,...])"]
+        if src_test is not None and T is not None:
+            src_arr = np.asarray(src_test)
+            present = set(src_arr.tolist())
+            ordered = [s for s in (meta.get("source_names") or sorted(present)) if s in present]
+            src_rels = []
+            lines.append("-" * 62)
+            for sname in ordered:
+                m = src_arr == sname
+                r_s, c_s = slope_metrics(P[m], T[m])
+                src_rels.append(r_s)
+                lines.append(f"  [{sname}] relRMSE / cos  {r_s:.4f} / {c_s:.4f}  (n={int(m.sum())})")
+            if src_rels:
+                lines.append(f"跨相位族最差 relRMSE   {max(src_rels):.4f}")
         coefs = meta.get("coefs_test")
         if coefs is not None and len(coefs) == n:
             coefs_h = coefs
@@ -356,6 +399,8 @@ def run_test(args):
             r["Slope_RMSE"] = float(np.sqrt(np.mean((p2 - t2) ** 2)))
             r["Slope_Cos"] = float((p2 * t2).sum()
                                    / (np.linalg.norm(p2) * np.linalg.norm(t2) + 1e-12))
+            if src_test is not None:
+                r["Source"] = str(src_test[i])
         else:
             r["MSE"] = float(np.mean((P[i] - T[i]) ** 2))
             r["Sign_Err"] = int(np.sum(np.sign(P[i]) * np.sign(T[i]) < 0))
