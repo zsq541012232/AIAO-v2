@@ -67,7 +67,7 @@ def add_test_args(p):
     p.add_argument("--no_shift", action="store_true")
     p.add_argument("--no_log", action="store_true")
     p.add_argument("--sim_set", action="append", default=[])
-    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default=None,
+    p.add_argument("--phase_mode", choices=["free", "turbulence"], default=None,
                    help="hartmann 仿真相位分布（默认沿用训练 checkpoint 配置）")
     p.add_argument("--num_visualize", type=int, default=10)
     p.add_argument("--save_preds", choices=["auto", "always", "never"], default="auto")
@@ -231,13 +231,20 @@ def run_test(args):
         if args.task == "hartmann" and data_mode == "sim":
             saved_sc = saved_meta.get("sim_config") if isinstance(saved_meta, dict) else None
             if isinstance(saved_sc, dict):
-                default_pm = saved_sc.get("phase_mode") or "universal"
+                default_pm = saved_sc.get("phase_mode") or "free"
                 sim_ov = dict(saved_sc)
             else:
                 # 旧 checkpoint（无 sim_config 与 phase_mode 记录）默认回到旧纯湍流测试池
-                default_pm = ("turbulence" if ckpt is not None else "universal")
+                default_pm = ("turbulence" if ckpt is not None else "free")
                 sim_ov = parse_hartmann_sim_overrides(saved_args.get("sim_set", []) or [])
             pm_saved = args.phase_mode or saved_args.get("phase_mode") or default_pm
+            if pm_saved == "universal":
+                pm_saved = "free"
+            # 过滤早期草稿 checkpoint sim_config 中已废弃的字段，避免构造新配置报错
+            from dataclasses import fields as dc_fields
+            from datasets.simulate import HartmannSimConfig
+            valid_keys = {f.name for f in dc_fields(HartmannSimConfig)}
+            sim_ov = {k: v for k, v in sim_ov.items() if k in valid_keys}
             sim_ov["phase_mode"] = pm_saved
             for k_cli, v_cli in (("extent", args.extent), ("noise_std", args.noise),
                                  ("defocus", args.defocus), ("wavefront_rms_waves", args.wavefront),

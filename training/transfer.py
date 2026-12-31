@@ -94,7 +94,7 @@ def add_transfer_args(p):
     p.add_argument("--n_val", type=int, default=None)
     p.add_argument("--n_test", type=int, default=None)
     p.add_argument("--sim_set", action="append", default=[])
-    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default=None,
+    p.add_argument("--phase_mode", choices=["free", "turbulence"], default=None,
                    help="通用微调且 data=sim 时的仿真相位分布（默认沿用预训练 checkpoint 配置）")
 
     # 在环基准与出图
@@ -464,7 +464,7 @@ def run_plain_transfer(args):
         outer_radius=mcfg_ck.get("outer_radius", 0.90), dim=128,
         depth=6, heads=4, no_cell_mask=False, w_pixel=1.0, w_half=0.5, w_flux=0.5,
         w_centroid=0.2, missing_boost=1.0, n_train=1000, n_val=120, n_test=120,
-        image_size=256, sim_set=[], phase_mode="universal", img_scale=None,
+        image_size=256, sim_set=[], phase_mode="free", img_scale=None,
         no_center=False, center_thr=0.05,
         extent=4.8, noise=0.002, defocus=4.0, wavefront=0.4, no_shift=False, num_modes=35,
         prefixes="IFimg,DFimg", no_log=False, device=str(train_device),

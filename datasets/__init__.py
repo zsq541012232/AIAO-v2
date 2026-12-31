@@ -102,8 +102,8 @@ def build_dataloaders(task, data="real", data_dir=None, batch_size=32,
             if "num_subap" in kwargs and kwargs["num_subap"] is not None:
                 cfg.num_subap = int(kwargs["num_subap"])
 
-            # 纯湍流模式直接走旧版固定集生成函数（无 sim_config 透传），保证与历史版本逐位一致；
-            # universal 模式验证/测试固定预生成（同种子同配置，选优指标跨 epoch 可比）。
+            # 纯湍流模式直接走旧版固定集生成函数（与历史版本逐位一致）；
+            # free 自由相位模式验证/测试固定预生成（同种子同配置，选优指标跨 epoch 可比）。
             def _make_fixed(n, s):
                 if cfg.phase_mode == "turbulence" and source_weights is None:
                     leg_kw = dict(

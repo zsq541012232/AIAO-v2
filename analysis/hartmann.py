@@ -63,10 +63,10 @@ def add_hartmann_analysis_args(p):
     p.add_argument("--center_thr", type=float, default=None, help="质心归中阈值比例（默认沿用训练 0.05）")
     p.add_argument("--no_center", action="store_true", help="仿真测试关闭光斑质心归中（测漂移鲁棒性）")
     p.add_argument("--no_shift", action="store_true", help="仿真测试关闭随机机械平移")
-    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default=None,
+    p.add_argument("--phase_mode", choices=["free", "turbulence"], default=None,
                    help="仿真相位分布：默认沿用权重 checkpoint 配置（旧 checkpoint 默认 turbulence）")
     p.add_argument("--sim_set", action="append", default=[],
-                   help="覆盖 HartmannSimConfig 字段，如 slope_rms_range='[0.4,16.0]'（可重复）")
+                   help="覆盖 HartmannSimConfig 字段，如 slope_rms_range='[0.4,30.0]'（可重复）")
     p.add_argument("--seed", type=int, default=2026, help="独立测试仿真随机种子（默认与训练 seed 错开）")
     p.add_argument("--no_zh", action="store_true", help="强制英文图注（默认自动检测中文字体）")
     p.add_argument("--dpi", type=int, default=170)
@@ -110,7 +110,9 @@ def run_hartmann_analysis(args):
         saved_sc = meta_ck.get("sim_config") if isinstance(meta_ck, dict) else None
         default_pm = ((saved_sc or {}).get("phase_mode")
                       or sa.get("phase_mode")
-                      or ("turbulence" if "sim_config" not in meta_ck and "phase_mode" not in sa else "universal"))
+                      or ("turbulence" if "sim_config" not in meta_ck and "phase_mode" not in sa else "free"))
+        if default_pm == "universal":
+            default_pm = "free"
         pm = args.phase_mode or default_pm
         pm_used = pm
         n_pool = max(int(args.num_pool), 1)
@@ -130,6 +132,10 @@ def run_hartmann_analysis(args):
         else:
             sim_ov = dict(saved_sc) if isinstance(saved_sc, dict) else \
                 parse_hartmann_sim_overrides(sa.get("sim_set") or [])
+            from dataclasses import fields as dc_fields
+            from datasets.simulate import HartmannSimConfig
+            valid_keys = {f.name for f in dc_fields(HartmannSimConfig)}
+            sim_ov = {k: v for k, v in sim_ov.items() if k in valid_keys}
             sim_ov["phase_mode"] = pm
             for k, v in (("extent", args.extent), ("defocus", args.defocus),
                          ("noise_std", args.noise), ("wavefront_rms_waves", args.wavefront),
@@ -193,7 +199,7 @@ def run_hartmann_analysis(args):
                            shift=shift, center_thr=center_thr, seed=int(args.seed)),
         "metrics": summary_stat,
         "reference_wavefront": (("真值子孔径斜率最小二乘投影到 n<=7 Zernike 基的系数（非 Zernike 残差保留在斜率标签中）"
-                                 if pm_used == "universal" else "仿真真值 Zernike 系数 coefs")
+                                 if pm_used != "turbulence" else "仿真真值 Zernike 系数 coefs")
                                 if true_coefs is not None
                                 else "标签斜率经 ZernikeSlopeBasis 最小二乘拟合的参考系数"),
     }

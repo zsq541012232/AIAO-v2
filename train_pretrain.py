@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """预训练统一入口（从零或 --init_weights 暖启动训练基础模型）。
 
-    # 常规监督预训练：PSF → 斜率（默认 universal 六族广义相位均匀分层，覆盖湍流与变形镜等因素）
+    # 常规监督预训练：PSF → 斜率（默认 free 自由任意相位均匀分层，不假设大气/变形镜先验）
     python train_pretrain.py --task hartmann --data sim --n_train 1000 --epochs 20
 
     # 仅用纯大气湍流相位预训练（与历史版本一致）

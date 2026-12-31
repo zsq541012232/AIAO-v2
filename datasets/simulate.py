@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""广义波前（大气湍流 / 变形镜 / 自由相位）/ PSF 对 / 哈特曼斜率标签仿真。
+"""自由相位 / PSF 对 / 哈特曼斜率标签仿真（不假设大气湍流或变形镜器件模型）。
 
 用途：在没有实测数据时生成训练数据，或做算法验证。
 输出与实测数据格式完全一致，因此 train_pretrain.py 的 --data sim 与 --data real 走同一套代码。
 
     make_simulated_dataset(n) → images [N,2,256,256], slopes [N,2N_sub], coefs [N,36], meta
-    默认 phase_mode="universal"：6 族相位源（turbulence / dm_modal / dm_influence / ao_mix /
-    freeform / localized）族间精确配额 + 族内拉丁超立方（LHS）分层 + 斜率幅值线性/对数分层；
-    phase_mode="turbulence" 为旧版纯大气湍流路径（无 sim_config 时逐位复现历史版本）。
+    默认 phase_mode="free"：把相位当作光瞳上的**任意二维函数 φ(x,y)**，在函数空间本身做
+    5 个纯数学形态层的精确配额 + 层内拉丁超立方（LHS）分层 + 目标斜率幅值对数均匀分层；
+    大气湍流、变形镜面形都只是任意相位的特殊子集，不被任何器件约束所限制。
+    phase_mode="turbulence" 始终走历史原版纯 Kolmogorov 湍流函数（逐位兼容旧结果）。
 
 标签严格由最终净相位（去 tilt/活塞后）的像素梯度在子孔径内平均得到，不做有限阶 Zernike 截断；
 coefs 仅为真值斜率在 n<=7 Zernike 梯度基上的最小二乘投影（供既有波前指标/绘图使用）。
 
 网络输入为**原始强度图**（不做 sqrt / log1p 等压缩），与部署端一致。
 """
+import hashlib
 import math
 from dataclasses import asdict, dataclass, field
 
@@ -21,7 +23,6 @@ import numpy as np
 import torch
 from scipy import fft as sfft
 from scipy.sparse import csr_matrix
-from scipy.special import ndtri
 from scipy.stats import qmc
 from torch.utils.data import Dataset
 
@@ -31,7 +32,7 @@ from .hartmann import center_psf
 
 
 # ===========================================================================
-# Zernike 基（仅用于生成仿真波前与评估，网络前向不使用）
+# Zernike 基（仅用于旧湍流生成与评估投影，网络前向与自由相位合成均不使用）
 # ===========================================================================
 def _radial_poly(n, m, rho):
     """Zernike 径向多项式 R_n^m(rho)。"""
@@ -263,23 +264,30 @@ def _make_turbulence_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_
 
 
 # ===========================================================================
-# 广义相位仿真（湍流 + 变形镜 + 自由相位）与分布均匀采样
+# 自由相位函数空间采样（无任何器件/大气先验）与分布均匀分层
 # ===========================================================================
 PHASE_SOURCE_NAMES = (
-    "turbulence",      # 大气湍流（Kolmogorov Zernike / 带限 Fourier 混合）
-    "dm_modal",        # 变形镜模态响应（可控阶数带宽、增益不均、串扰、死模态/极性误差、行程削顶）
-    "dm_influence",    # 变形镜离散执行器影响函数（高斯耦合、局部面形、量化、非线性、打印残差）
-    "ao_mix",          # 大气 + 非理想 DM 校正 + NCPA 净残余（欠校正/过校正/反号/独立叠加）
-    "freeform",        # 非湍流平滑自由相位（高斯随机场、蓝谱/带通谱、稀疏高阶 Zernike、连续正弦波）
-    "localized",       # 局部高斯凹凸/抛光缺陷/像差团簇，可叠加平滑背景
+    "spectral",          # 连续方向随机波矢平面波叠加（功率律指数从蓝谱到红谱连续采样）
+    "isotropic_field",   # 各向同性径向核滤波随机场（相关长度跨尺度对数均匀）
+    "localized_bumps",   # 局部椭圆凸起/凹陷随机叠加（跨尺度宽度、随机朝向、非高斯幅值）
+    "piecewise",         # 随机分块相位（随机 Voronoi 种子，softmax 温度从锐台阶到平滑过渡）
+    "free_mix",          # 上述四类单位斜率相位的自由凸组合（单纯形分层权重）
 )
 
-PLAN_U_S_DIM = 64   # 每个族独立的 LHS 标量列数；第 0 列固定留给目标斜率 RMS 幅值
+PLAN_U_S_DIM = 64        # 每层独立的 LHS 标量列数；第 0 列固定留给目标斜率 RMS 幅值
+_MAX_WAVES = 48          # spectral 单层最大平面波数（u_m 预留 48*3 列）
+_MAX_BUMPS = 24          # localized_bumps 单层最大凸点数（u_m 预留 24*8 列）
+_MAX_SEEDS = 32          # piecewise 单层最大种子数（u_m 预留 32*3 列）
 
 
 @dataclass
 class HartmannSimConfig:
-    """PSF 在焦/离焦对 → 子孔径斜率任务的通用相位仿真配置。
+    """PSF 在焦/离焦对 → 子孔径斜率任务的自由相位仿真配置。
+
+    核心思想：不假设相位来自大气湍流，也不假设相位来自变形镜（无执行器、影响函数、
+    可控模态、行程限幅等器件约束），直接把相位看作光瞳上的**任意二维函数 φ(x, y)**，
+    从函数空间的不同数学形态层均匀采样参数，经精确衍射得到在焦/离焦 PSF 对，并对
+    **同一个最终净相位**计算子孔径平均梯度作为斜率标签。湍流与 DM 面形自然作为子集被包含。
 
     相位与斜率物理约定（与实测、`ZernikeSlopeBasis`、`center_psf` 完全对齐）：
       - 相位 `phi` 单位 rad，定义在光瞳半径 = 1 的归一化坐标 `(X, Y)` 上；
@@ -288,44 +296,54 @@ class HartmannSimConfig:
       - 默认 `exclude_tilt=True`：先从相位中扣除最佳拟合线性倾斜平面（`mx*X + my*Y`），
         再算 PSF 与斜率。因此所有子孔径平均斜率的均值精确为 0，与质心归中/机械漂移下
         公共 tilt 不可观测的物理事实一致；
-      - `slope_rms_range` 使用子孔径**矢量斜率 RMS** `sqrt(mean(sx^2 + sy^2))`（rad/单位长度）。
-        作为参照，旧版纯湍流 `wavefront_rms_waves=0.4` 的该值中位数约 8.7。
+      - `slope_rms_range` 使用子孔径**矢量斜率 RMS** `sqrt(mean(sx^2 + sy^2))`（rad/单位长度），
+        `amp_log_uniform=True` 时在该区间对数均匀分层（默认 0.4~30.0，跨近两个数量级：
+        从近衍射极限微弱相位到强像差散斑相位；作为参照，旧湍流 wavefront_rms_waves=0.4 的中位数约 8.3）。
 
     `phase_mode`：
-      - `"universal"`（默认）：按 `source_weights` 混合 6 类相位源，族间最大余数精确配额、
-        族内拉丁超立方（LHS）分层采样，目标斜率 RMS 线性均匀 + 对数均匀混合；
-      - `"turbulence"`：仅大气湍流；`make_simulated_dataset` 在不附加 `sim_config` 时直接走
-        旧版纯湍流函数（逐位兼容旧结果），在线训练时由本配置生成同分布湍流。
+      - `"free"`（默认）：5 个纯数学形态层按 `source_weights` 精确配额 + 层内 LHS 分层采样，
+        训练集默认在线逐 epoch 重新分层（`online_train=True`）；
+      - `"turbulence"`：纯大气湍流，始终逐位走旧版 `_make_turbulence_simulated_dataset`
+        （仅使用 `image_size/extent/d_over_r0/defocus/noise_std/wavefront_rms_waves/shift/center/
+        center_thr/num_subap` 这组原生参数，强制 `online_train=False`）。
 
-    `source_weights`：配置字段按相对权重覆盖默认等权 1（例如 `{"dm_influence": 3.0}` 表示
-    DM 影响函数权重为其余的 3 倍）；显式传给 `make_simulated_dataset(..., source_weights=...)`
-    或 `generate(..., source_weights=...)` 的字典视为完整配比（未列出的族权重为 0）。
+    `source_weights`：非空时视为完整配比（未列出的层权重为 0）；空字典 `{}` 表示 5 层等权。
     """
 
-    # 几何与衍射
+    # 几何与衍射（与历史接口兼容）
     image_size: int = 256
     extent: float = 4.8
     num_subap: int = 148
-    d_over_r0: float = 3.0              # 兼容旧接口记录；系数法湍流强度由 wavefront_rms_waves / slope_rms 决定
+    d_over_r0: float = 3.0
     pad: int = 2                        # PSF FFT 零填充倍数（2 = 与旧版一致的像素积分抗混叠）
-    modal_n_max: int = 12               # 相位合成用 Zernike 最高径向阶（评估系数仍固定投影到 n_max=7）
+    wavefront_rms_waves: float = 0.4    # 仅 turbulence 模式使用的入射非 tilt 波前 RMS（λ）
 
     # 分布与幅值
-    phase_mode: str = "universal"
+    phase_mode: str = "free"
     source_weights: dict = field(default_factory=dict)
-    slope_rms_range: tuple = (0.4, 16.0)
-    log_amp_fraction: float = 0.35      # 对数均匀幅值样本比例（覆盖近零残余到最大斜率），其余线性均匀
-    log_slope_rms_min: float = 0.15     # 对数均匀幅值下限（rad/单位长度）
-    max_phase_rms_waves: float = 2.5    # 光瞳相位 RMS 安全上限（λ），防止极端高频纯散斑不可观测；<=0 关闭
+    slope_rms_range: tuple = (0.4, 30.0)
+    amp_log_uniform: bool = True        # True: 斜率 RMS 对数均匀 LHS；False: 线性均匀 LHS
+    max_sub_slope: float = 100.0        # 单个最大子孔径矢量斜率安全上限（rad/单位光瞳半径），保证光斑主要能量留在视场内；<=0 关闭
+    max_phase_rms_waves: float = 4.0    # 光瞳相位 RMS 安全上限（λ）；<=0 关闭
     exclude_tilt: bool = True
-    online_train: bool | None = None    # 训练集按需在线生成（每 epoch 新 LHS 计划）；None 时 universal=True
+    online_train: bool | None = None    # None 时 free→True，turbulence→False（强制逐位旧路径）
+
+    # 自由相位形态层范围参数（全部由 LHS 列连续/整数分层驱动，无固定基方向或器件结构假设）
+    spectral_alpha_range: tuple = (-0.8, 3.0)      # 平面波振幅谱指数 f^{-alpha}（alpha<0 偏蓝谱，Kolmogorov alpha≈1.83 仅为普通一点）
+    spectral_fmin_range: tuple = (0.2, 1.2)        # 谱下限（cycles / 光瞳半径）
+    spectral_fmax_range: tuple = (1.8, 6.0)        # 谱上限（cycles / 光瞳半径），内部保证 >= f_lo+0.4
+    spectral_waves_range: tuple = (4, 48)          # 每帧叠加平面波数 n_w（上限 _MAX_WAVES）
+    field_corr_range: tuple = (0.07, 0.8)          # 随机场相关长度 ell（光瞳半径单位，对数均匀），核 (1+(2πf·ell)^2)^{-p}
+    bump_count_range: tuple = (1, 24)              # 局部凸起数量 n_b（上限 _MAX_BUMPS）
+    bump_width_range: tuple = (0.04, 0.35)         # 局部凸起基础宽度 w_scale（光瞳半径单位，对数均匀）
+    piecewise_seed_range: tuple = (2, 32)          # 分块种子数 K（上限 _MAX_SEEDS）
+    piecewise_tau_range: tuple = (0.003, 0.2)      # softmax 分配温度 tau（光瞳半径单位，对数均匀：锐台阶 → 平滑过渡）
 
     # 离焦与相机域随机化
     defocus: float = 4.0                # 离焦相位幅值（rad），形状 2*rho^2 - 1，与旧版一致
     defocus_jitter: float = 0.15        # 离焦幅值相对抖动 ±比例（0 关闭）
     noise_std: float = 0.002
     noise_jitter: float = 0.5           # 每通道读出噪声 std 相对抖动 [1-j, 1+j]
-    wavefront_rms_waves: float = 0.4    # 纯湍流模式入射非 tilt 波前 RMS（λ），与旧版一致
     shot_noise: float = 0.005
     bg_max: float = 0.03
     exposure_min: float = 0.85
@@ -337,48 +355,23 @@ class HartmannSimConfig:
     center_thr: float = 0.05
     center_residual_px: float = 0.35    # 归中后残余亚像素偏移上限（像素）
 
-    # 湍流与自由相位频谱
-    kolmogorov_alpha_range: tuple = (1.5, 2.1)     # 振幅谱指数 `(k)^(-alpha)`，Kolmogorov 标准 11/6≈1.833
-    freeform_corr_range: tuple = (0.07, 0.35)      # 高斯随机场相关长度（光瞳半径单位）
-    fourier_fmin_range: tuple = (0.45, 2.2)        # 带通空间频率下限（cycles / 光瞳半径）
-    fourier_fmax_range: tuple = (1.2, 3.5)         # 带通空间频率上限；均限制在子孔径可分辨频带内
-    localized_width_range: tuple = (0.07, 0.28)    # 局部高斯凹凸 σ 范围（光瞳半径单位）
-
-    # 变形镜非理想特性
-    dm_n_min: int = 2                             # DM 可控最低径向阶（>=2 不含 tip/tilt）
-    dm_order_range: tuple = (5, 9)                # 每帧 DM 最高可控径向阶范围（整数）
-    dm_gain_range: tuple = (0.75, 1.25)            # 执行器/模态增益不均
-    dm_crosstalk: float = 0.06                    # 模态间串扰强度
-    dm_stroke_drive_range: tuple = (0.8, 2.0)     # 驱动幅值倍数（配合限幅产生不同程度的行程饱和）
-    dm_stroke_lim_range: tuple = (0.5, 1.0)       # 归一化行程限幅阈值范围
-    dm_actuators_range: tuple = (6, 14)           # 2.4 光瞳宽度内的执行器格数范围 -> 间距 2.4/m ≈ 0.17~0.40
-    dm_sigma_ratio_range: tuple = (0.45, 0.85)    # 高斯影响函数 σ / 执行器间距（邻接耦合强度）
-    dm_quant_prob: float = 0.30                   # 触发 DAC 量化非线性的概率
-    dm_quant_levels_range: tuple = (16, 128)      # 量化电平数范围
-    dm_polarity_prob: float = 0.15                # 单样本出现单个模态极性反接的概率
-    dm_dead_prob: float = 0.15                    # 单样本出现部分模态不可控/死模态的概率
-    ncpa_ratio_range: tuple = (0.0, 0.20)         # ao_mix 中 NCPA 相对斜率权重范围
-
     def __post_init__(self):
-        if self.phase_mode not in ("universal", "turbulence"):
-            raise ValueError(f"未知 phase_mode '{self.phase_mode}'，可选 universal / turbulence")
+        if self.phase_mode not in ("free", "turbulence"):
+            raise ValueError(f"未知 phase_mode '{self.phase_mode}'，可选 free / turbulence")
         if int(self.image_size) < 16 or float(self.extent) <= 1.05:
             raise ValueError("image_size 需 >=16 且 extent 需 >1.05（保证子孔径掩膜在相位网格内部）")
         if int(self.num_subap) < 1 or int(self.pad) < 1:
             raise ValueError("num_subap 与 pad 必须为正整数")
-        if not (2 <= int(self.modal_n_max) <= 15):
-            raise ValueError("modal_n_max 需在 [2, 15] 内")
         if not (self.defocus > 0):
             raise ValueError("defocus 必须 >0（在焦/离焦相位多样性是符号可辨识的前提）")
         if not (0.0 <= self.defocus_jitter < 0.9):
             raise ValueError("defocus_jitter 需在 [0, 0.9) 内")
 
         tuple_fields = (
-            "slope_rms_range", "kolmogorov_alpha_range", "freeform_corr_range",
-            "fourier_fmin_range", "fourier_fmax_range", "localized_width_range",
-            "dm_order_range", "dm_gain_range", "dm_stroke_drive_range", "dm_stroke_lim_range",
-            "dm_actuators_range", "dm_sigma_ratio_range", "dm_quant_levels_range",
-            "ncpa_ratio_range",
+            "slope_rms_range", "spectral_alpha_range", "spectral_fmin_range",
+            "spectral_fmax_range", "spectral_waves_range", "field_corr_range",
+            "bump_count_range", "bump_width_range", "piecewise_seed_range",
+            "piecewise_tau_range",
         )
         for name in tuple_fields:
             v = tuple(getattr(self, name))
@@ -386,19 +379,19 @@ class HartmannSimConfig:
                 raise ValueError(f"{name} 需为 (lo, hi) 且 lo <= hi，收到 {v}")
             setattr(self, name, v)
 
-        if self.slope_rms_range[0] <= 0 or self.log_slope_rms_min <= 0:
-            raise ValueError("slope_rms_range 与 log_slope_rms_min 必须为正数")
-        if not (0.0 <= self.log_amp_fraction <= 1.0):
-            raise ValueError("log_amp_fraction 需在 [0, 1] 内")
-        if not (2 <= int(self.dm_n_min) <= 15):
-            raise ValueError("dm_n_min 需在 [2, 15] 内（默认不含 piston/tip/tilt）")
-        if not (2 <= int(self.dm_order_range[1]) <= int(self.modal_n_max)):
-            raise ValueError("dm_order_range 上限需在 [2, modal_n_max] 内")
-        if not (2 <= int(self.dm_actuators_range[0]) <= int(self.dm_actuators_range[1]) <= 16):
-            raise ValueError("dm_actuators_range 需满足 2 <= lo <= hi <= 16")
-        if not (0.0 <= self.dm_quant_prob <= 1.0 and 0.0 <= self.dm_polarity_prob <= 1.0
-                and 0.0 <= self.dm_dead_prob <= 1.0):
-            raise ValueError("dm_quant_prob / dm_polarity_prob / dm_dead_prob 需在 [0,1] 内")
+        if self.slope_rms_range[0] <= 0:
+            raise ValueError("slope_rms_range 必须为正数")
+        for name in ("spectral_fmin_range", "field_corr_range", "bump_width_range",
+                     "piecewise_tau_range"):
+            if getattr(self, name)[0] <= 0:
+                raise ValueError(f"{name} 下限必须大于 0（对数均匀插值要求）")
+        for name, cap, min_lo in (("spectral_waves_range", _MAX_WAVES, 1),
+                                  ("bump_count_range", _MAX_BUMPS, 1),
+                                  ("piecewise_seed_range", _MAX_SEEDS, 2)):
+            lo, hi = getattr(self, name)
+            if (float(lo) != int(round(lo)) or float(hi) != int(round(hi))
+                    or not (min_lo <= int(round(lo)) <= int(round(hi)) <= cap)):
+                raise ValueError(f"{name} 需为满足 {min_lo} <= lo <= hi <= {cap} 的整数范围，收到 {(lo, hi)}")
         if self.max_shift_px < 0 or self.center_residual_px < 0 or self.blur_sigma_max < 0:
             raise ValueError("max_shift_px / center_residual_px / blur_sigma_max 不能为负")
         if not (0.0 <= self.noise_jitter <= 1.0):
@@ -412,15 +405,16 @@ class HartmannSimConfig:
         user_w = dict(self.source_weights or {})
         unknown = set(user_w) - set(PHASE_SOURCE_NAMES)
         if unknown:
-            raise ValueError(f"未知 source_weights 相位源 {sorted(unknown)}，可选 {list(PHASE_SOURCE_NAMES)}")
-        # 非空 source_weights 视为完整配比（未列出族为 0）；空字典表示六族等权
+            raise ValueError(f"未知 source_weights 相位层 {sorted(unknown)}，可选 {list(PHASE_SOURCE_NAMES)}")
         w = ({k: float(user_w.get(k, 0.0)) for k in PHASE_SOURCE_NAMES} if user_w
              else {k: 1.0 for k in PHASE_SOURCE_NAMES})
         if any(v < 0 for v in w.values()) or sum(w.values()) <= 0:
             raise ValueError("source_weights 必须非负且总和大于 0")
         self.source_weights = w
-        if self.online_train is None:
-            self.online_train = (self.phase_mode == "universal")
+        if self.phase_mode == "turbulence":
+            self.online_train = False
+        elif self.online_train is None:
+            self.online_train = True
         self.online_train = bool(self.online_train)
 
 
@@ -434,10 +428,6 @@ def _randint_lhs(u, lo, hi):
     lo_i, hi_i = int(round(lo)), int(round(hi))
     u_c = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0 - 1e-12)
     return np.minimum(hi_i, lo_i + np.floor(u_c * (hi_i - lo_i + 1)).astype(np.int64))
-
-
-def _unit_rand(u, eps=1e-6):
-    return np.clip(np.asarray(u, dtype=np.float64), eps, 1.0 - eps)
 
 
 def _largest_remainder_array(n, weights_arr):
@@ -458,9 +448,8 @@ class PhaseSamplePlan:
     """一次固定样本量的分层采样计划（只存参数，不存图像/相位，内存占用 MB 级）。"""
 
     source_ids: np.ndarray   # [N] int64，PHASE_SOURCE_NAMES 下标
-    u_s: np.ndarray          # [N, PLAN_U_S_DIM] float32，各族内 LHS 分层标量
-    u_m: np.ndarray          # [N, m_dim] float32，各族内 LHS 分层模态/位置系数
-    log_amp: np.ndarray      # [N] bool，本帧幅值使用对数均匀还是线性均匀映射
+    u_s: np.ndarray          # [N, PLAN_U_S_DIM] float32，层内 LHS 分层标量（第 0 列为斜率 RMS 分层变量）
+    u_m: np.ndarray          # [N, m_dim] float32，层内 LHS 分层原语坐标/频率/种子参数
 
 
 _GRID_NORM_CACHE = {}
@@ -556,28 +545,17 @@ def _r_energy_from_map(rr_flat, inten, q=0.99):
     return int(np.searchsorted(cdf, q * float(cdf[-1])))
 
 
-def _rotate_zernike_coefs(c, names, delta):
-    """将 `phi(theta)` 旋转为 `phi(theta + delta)` 的 Zernike 系数（精确解析旋转）。"""
-    out = np.array(c, dtype=np.float64, copy=True)
-    delta = np.asarray(delta, dtype=np.float64).reshape(-1)
-    idx_of = {nm: i for i, nm in enumerate(names)}
-    n_max = max(n for n, _ in names)
-    for n in range(1, n_max + 1):
-        for m_abs in range(n % 2 or 2, n + 1, 2):   # m 与 n 同奇偶
-            i_sin, i_cos = idx_of[(n, -m_abs)], idx_of[(n, m_abs)]
-            cs, sn = np.cos(m_abs * delta), np.sin(m_abs * delta)
-            cc, ss = c[:, i_cos], c[:, i_sin]
-            out[:, i_cos] = cc * cs + ss * sn
-            out[:, i_sin] = -cc * sn + ss * cs
-    return out
-
-
 class GeneralPhaseSimulator:
-    """广义相位 + PSF 对 + 子孔径斜率仿真器（纯相位合成 → 精确斜率标签 → 衍射成像）。
+    """自由任意相位 + PSF 对 + 子孔径斜率仿真器（任意相位函数 → 精确斜率标签 → 衍射成像）。
 
-    内部所有相位合成都只在光瞳及子孔径梯度模板覆盖的采样点集（通常约 2.5k 像素）上进行，
-    子孔径平均梯度用预计算稠密矩阵 `Gx/Gy`（数学上严格等于 `np.gradient` 后孔径掩膜平均）
-    计算；最终送入衍射 FFT 前再展开到完整 `[H, W]` 网格。因此非 Zernike 相位标签无任何模态截断误差。
+    内部所有相位合成都只在光瞳及子孔径梯度模板覆盖的采样点集（约数千像素）上进行，
+    子孔径平均梯度用预计算矩阵 `Gx/Gy`（数学上严格等于 `np.gradient` 后孔径掩膜平均）
+    计算；最终送入衍射 FFT 前再展开到完整 `[H, W]` 网格。因此任意非 Zernike 相位的标签
+    都无模态截断误差，且与 PSF 输入严格来自同一个相位函数。
+
+    确定性约定：相位合成所依赖的随机数（随机场、分块高度、背景场）由该行样本计划参数
+    `(u_s, u_m)` 的哈希逐样本独立派生，因此同一计划行在任何批大小、切片顺序、`__getitem__`
+    或批量取数下生成的**相位与斜率标签完全一致**（相机噪声/抖动等成像随机性另由成像 rng 控制）。
     """
 
     def __init__(self, cfg: HartmannSimConfig | None = None, seed=0):
@@ -649,57 +627,29 @@ class GeneralPhaseSimulator:
         self.Gx = csr_matrix((gx_val, (gx_rows, gx_cols)), shape=(n_sub, self.cp_count)).toarray()
         self.Gy = csr_matrix((gy_val, (gy_rows, gy_cols)), shape=(n_sub, self.cp_count)).toarray()
 
-        # Zernike 相位基（无量纲形状；相位 rad = 2π * c_waves @ modes）
-        self.modes_pts, self.names = _zernike_modes(cfg.modal_n_max, self.rho_p, self.theta_p)
-        self.modes_pts = self.modes_pts.astype(np.float64)
-        self.Kp = self.modes_pts.shape[0]
-        self.mode_n = np.array([nm[0] for nm in self.names], dtype=np.int64)
-        self.modes_pupil = self.modes_pts[:, self.pupil_cp]
-        self.modes_pupil_pinv = np.linalg.pinv(self.modes_pupil, rcond=1e-6)   # [Npup, Kp]
-
-        # 下游波前指标固定使用 n_max=7 的评估基（K=36，与既有绘图/测试口径兼容）
+        # 下游波前指标/诊断固定使用 n_max=7 的评估基投影（K=36），仅作诊断，不约束相位与标签
         eval_modes_pts, eval_names = _zernike_modes(7, self.rho_p, self.theta_p)
         self.eval_names = eval_names
+        self.names = eval_names
         self.K_eval = len(eval_names)
         G_eval = np.empty((2 * n_sub, self.K_eval), dtype=np.float64)
         G_eval[0::2] = (eval_modes_pts.astype(np.float64) @ self.Gx.T).T
         G_eval[1::2] = (eval_modes_pts.astype(np.float64) @ self.Gy.T).T
         self.G_eval = G_eval
         self.G_eval_pinv = np.linalg.pinv(G_eval)
-        n7 = np.array([nm[0] for nm in eval_names], dtype=np.float64)
-        w7 = (n7 + 1.0) ** (-11.0 / 6.0)
-        w7[0] = 0.0
-        w7 /= np.sqrt((w7 ** 2).sum())
-        w7[n7 == 1.0] = 0.0
-        self._w7_legacy = w7
-        self._modes7_pts = eval_modes_pts.astype(np.float64)
 
-        # 带限 Fourier 余弦/正弦基（频率步长 0.5 cycles/光瞳半径，上限不超过子孔径 Nyquist 的 95%）
-        spacing = float(grid_spacing_from_coords(self.coords))
-        self.f_max_basis = min(3.55, 0.95 / (2.0 * spacing))
-        g = np.arange(-8, 9, dtype=np.float64) * 0.5
-        pairs = sorted([(fx, fy) for fx in g for fy in g
-                        if 0.45 <= math.hypot(fx, fy) <= self.f_max_basis],
-                       key=lambda t: (round(math.hypot(t[0], t[1]), 8), t[1], t[0]))
-        fm = []
-        ff = []
-        for fx, fy in pairs:
-            arg = 2.0 * math.pi * (fx * self.xp + fy * self.yp)
-            fm.append(np.cos(arg))
-            fm.append(np.sin(arg))
-            ff.extend([math.hypot(fx, fy), math.hypot(fx, fy)])
-        self.fourier_modes = np.asarray(fm, dtype=np.float64)     # [2*n_pairs, P]
-        self.fourier_freq = np.asarray(ff, dtype=np.float64)
-        self.n_fourier = self.fourier_modes.shape[0]
+        # rfft2 径向频率网格（单位 cycles / 光瞳半径），供各向同性随机场核滤波使用
+        fy = np.fft.fftfreq(h, d=self.px).astype(np.float32)[:, None]
+        fx = np.fft.rfftfreq(h, d=self.px).astype(np.float32)[None, :]
+        self._fft_f = np.hypot(fy, fx).astype(np.float32)
 
-        # 非重叠 `u_m` 列块（防止嵌套子生成器共享同一 LHS 列导致参数人为相关）
-        s0 = 0
-        b_t = self.Kp + self.n_fourier
-        self.sl_m_turb = slice(s0, s0 + b_t); s0 += b_t
-        self.sl_m_z = slice(s0, s0 + self.Kp); s0 += self.Kp
-        self.sl_m_act = slice(s0, s0 + 256); s0 += 256
-        self.sl_m_bump = slice(s0, s0 + 192); s0 += 192
-        self.plan_u_m_dim = s0
+        # 非重叠 `u_m` 列块（互不重叠，防止不同原语共享同一 LHS 列导致参数人为相关）
+        self.sl_m_wave = slice(0, 3 * _MAX_WAVES)                    # 0:144
+        self.sl_m_bump = slice(self.sl_m_wave.stop,
+                               self.sl_m_wave.stop + 8 * _MAX_BUMPS)  # 144:336
+        self.sl_m_seed = slice(self.sl_m_bump.stop,
+                               self.sl_m_bump.stop + 3 * _MAX_SEEDS)  # 336:432
+        self.plan_u_m_dim = self.sl_m_seed.stop
 
         self._defocus_shape = (2.0 * self.rho ** 2 - 1.0).astype(np.float32)
         self._bg_x = (self.X / cfg.extent).astype(np.float32)[None]
@@ -709,12 +659,10 @@ class GeneralPhaseSimulator:
 
     # ---------------- 计划与分布配比 ----------------
     def effective_source_weights(self, source_weights=None):
-        if self.cfg.phase_mode == "turbulence":
-            return {k: (1.0 if k == "turbulence" else 0.0) for k in PHASE_SOURCE_NAMES}
         if source_weights is not None:
             unknown = set(source_weights) - set(PHASE_SOURCE_NAMES)
             if unknown:
-                raise ValueError(f"未知相位源 {sorted(unknown)}，可选 {list(PHASE_SOURCE_NAMES)}")
+                raise ValueError(f"未知相位层 {sorted(unknown)}，可选 {list(PHASE_SOURCE_NAMES)}")
             w = np.array([max(0.0, float(source_weights.get(k, 0.0))) for k in PHASE_SOURCE_NAMES])
         else:
             w = np.array([max(0.0, float(self.cfg.source_weights[k])) for k in PHASE_SOURCE_NAMES])
@@ -724,7 +672,7 @@ class GeneralPhaseSimulator:
         return {k: float(w[i]) for i, k in enumerate(PHASE_SOURCE_NAMES)}
 
     def make_plan(self, n, seed_seq=None, source_weights=None):
-        """构建分层采样计划：族间最大余数精确配额，族内标量与系数分别独立 LHS 分层。"""
+        """构建分层采样计划：层间最大余数精确配额，每层独立的标量与参数表各自 LHS 分层。"""
         n = int(n)
         ss = seed_seq if isinstance(seed_seq, np.random.SeedSequence) else np.random.SeedSequence(seed_seq)
         rng = np.random.default_rng(ss)
@@ -735,25 +683,19 @@ class GeneralPhaseSimulator:
 
         u_s = np.empty((n, PLAN_U_S_DIM), dtype=np.float32)
         u_m = np.empty((n, self.plan_u_m_dim), dtype=np.float32)
-        log_amp = np.zeros(n, dtype=bool)
-        seeds = ss.spawn(3 * len(PHASE_SOURCE_NAMES))
+        seeds = ss.spawn(2 * len(PHASE_SOURCE_NAMES))
         for f in range(len(PHASE_SOURCE_NAMES)):
             pos = np.flatnonzero(source_ids == f)
             cnt = len(pos)
             if cnt == 0:
                 continue
             us_f = qmc.LatinHypercube(d=PLAN_U_S_DIM, scramble=True,
-                                      seed=np.random.default_rng(seeds[3 * f])).random(cnt)
+                                      seed=np.random.default_rng(seeds[2 * f])).random(cnt)
             um_f = qmc.LatinHypercube(d=self.plan_u_m_dim, scramble=True,
-                                      seed=np.random.default_rng(seeds[3 * f + 1])).random(cnt)
+                                      seed=np.random.default_rng(seeds[2 * f + 1])).random(cnt)
             u_s[pos] = us_f.astype(np.float32)
             u_m[pos] = um_f.astype(np.float32)
-
-            flags = np.zeros(cnt, dtype=bool)
-            k_log = int(round(self.cfg.log_amp_fraction * cnt))
-            flags[:k_log] = True
-            log_amp[pos] = flags[rng.permutation(cnt)]
-        return PhaseSamplePlan(source_ids=source_ids, u_s=u_s, u_m=u_m, log_amp=log_amp)
+        return PhaseSamplePlan(source_ids=source_ids, u_s=u_s, u_m=u_m)
 
     # ---------------- 相位基础运算（紧凑点集） ----------------
     def _slopes_pts(self, phi_pts):
@@ -778,15 +720,26 @@ class GeneralPhaseSimulator:
         phi = phi / np.maximum(vrms, 1e-12)[:, None]
         return phi, vrms
 
-    def _target_slope_rms(self, u_s, log_amp):
-        if self.cfg.phase_mode == "turbulence":
-            return None
+    def _row_rngs(self, u_s, u_m, tag=0):
+        """由每行计划参数哈希派生独立子生成器：相位只由该行参数决定，与分批方式无关。"""
+        us64 = np.ascontiguousarray(u_s, dtype=np.float64)
+        um64 = np.ascontiguousarray(u_m, dtype=np.float64)
+        rngs = []
+        for i in range(len(us64)):
+            h = hashlib.blake2b(digest_size=8)
+            h.update(int(tag).to_bytes(4, "little", signed=True))
+            h.update(us64[i].tobytes())
+            h.update(um64[i].tobytes())
+            rngs.append(np.random.default_rng(int.from_bytes(h.digest(), "little")))
+        return rngs
+
+    def _target_slope_rms(self, u_s):
+        """从 `u_s[:, 0]`（全局第 0 列 LHS 变量）映射到目标矢量斜率 RMS（对数或线性均匀）。"""
         lo, hi = self.cfg.slope_rms_range
-        u = u_s[:, 0]
-        lin = _lerp(lo, hi, u)
-        llo = max(1e-3, float(self.cfg.log_slope_rms_min))
-        logv = llo * (hi / llo) ** u
-        return np.where(log_amp, logv, lin).astype(np.float64)
+        u = u_s[:, 0].astype(np.float64)
+        if self.cfg.amp_log_uniform:
+            return lo * (hi / lo) ** u
+        return _lerp(lo, hi, u)
 
     def _finalize_phi_pts(self, raw_phi_pts, target_vrms):
         """去 tilt/活塞、按目标斜率 RMS 缩放、相位 RMS 安全限幅，并输出严格同源斜率标签。"""
@@ -795,6 +748,11 @@ class GeneralPhaseSimulator:
             sx0, sy0 = self._slopes_pts(phi)
             vrms0 = np.sqrt((sx0 * sx0 + sy0 * sy0).mean(axis=1))
             phi = phi * (target_vrms / np.maximum(vrms0, 1e-9))[:, None]
+            if self.cfg.max_sub_slope > 0:
+                sx1, sy1 = self._slopes_pts(phi)
+                msl = np.sqrt((sx1 * sx1 + sy1 * sy1).max(axis=1))
+                scap = np.minimum(1.0, self.cfg.max_sub_slope / np.maximum(msl, 1e-12))
+                phi = phi * scap[:, None]
             if self.cfg.max_phase_rms_waves > 0:
                 prms = np.sqrt((phi[:, self.pupil_cp] ** 2).mean(axis=1)) / (2.0 * math.pi)
                 cap = np.minimum(1.0, self.cfg.max_phase_rms_waves / np.maximum(prms, 1e-12))
@@ -837,318 +795,155 @@ class GeneralPhaseSimulator:
         out[:, self.compute_mask] = np.asarray(phi_pts, dtype=np.float32)
         return out
 
-    # ---------------- 子生成器（u_s 列均从本切片第 0 列起局部编号，且绝不读 col 全局 0） ----------------
-    def _turbulence_component(self, us, um, rng):
-        """Kolmogorov Zernike 与带限 Fourier 各半（由 LHS 列精确对半分层）的湍流原始相位（rad）。"""
+    # ---------------- 纯数学形态原语（us 从本切片第 0 列起局部编号；输出原始相位 rad） ----------------
+    def _raw_spectral(self, us, um, rngs=None):
+        """连续随机方向平面波叠加：方向 θ 在 [0,2π) 连续均匀，频率、初相 LHS 分层，振幅谱指数跨蓝/红谱。"""
+        cfg = self.cfg
         m = len(us)
+        alpha = _lerp(*cfg.spectral_alpha_range, us[:, 0])
+        f_lo = _lerp(*cfg.spectral_fmin_range, us[:, 1])
+        f_hi = np.maximum(_lerp(*cfg.spectral_fmax_range, us[:, 2]), f_lo + 0.4)
+        n_w = _randint_lhs(us[:, 3], *cfg.spectral_waves_range)
+        beta = _lerp(3.0, 8.0, us[:, 4])
+        gamma_f = _lerp(0.5, 3.0, us[:, 5])
+
         out = np.zeros((m, self.cp_count), dtype=np.float64)
-        sel_z = us[:, 0] < 0.5
-        sel_f = ~sel_z
-        a_lo, a_hi = self.cfg.kolmogorov_alpha_range
-
-        if sel_z.any():
-            usz = us[sel_z]
-            alpha = _lerp(a_lo, a_hi, usz[:, 1])
-            n_lo = min(5, int(self.cfg.modal_n_max))
-            n_top = np.clip(_randint_lhs(usz[:, 2], n_lo, self.cfg.modal_n_max), 2, self.cfg.modal_n_max)
-            band = (self.mode_n[None, :] >= 2) & (self.mode_n[None, :] <= n_top[:, None])
-            c_w = ndtri(_unit_rand(um[sel_z, :self.Kp])) * (self.mode_n + 1)[None, :] ** (-alpha[:, None]) * band
-            out[sel_z] = 2.0 * math.pi * (c_w @ self.modes_pts)
-
-        if sel_f.any():
-            usf = us[sel_f]
-            alpha = _lerp(a_lo, a_hi, usf[:, 3])
-            f_cut = _lerp(max(1.2, self.f_max_basis * 0.45), self.f_max_basis, usf[:, 4])
-            f = np.maximum(self.fourier_freq, 0.1)
-            env = (f[None, :] ** (-alpha[:, None])
-                   * (1.0 - np.exp(-(self.fourier_freq[None, :] / 0.45) ** 4))
-                   * np.exp(-(self.fourier_freq[None, :] / np.maximum(f_cut[:, None], 0.3)) ** 8))
-            cf = ndtri(_unit_rand(um[sel_f, self.Kp:self.Kp + self.n_fourier])) * env
-            out[sel_f] = cf @ self.fourier_modes
+        max_w = min(_MAX_WAVES, int(round(cfg.spectral_waves_range[1])))
+        for w in range(max_w):
+            rows = np.flatnonzero(n_w > w)
+            if len(rows) == 0:
+                break
+            u_f = um[rows, 3 * w].astype(np.float64)
+            u_th = um[rows, 3 * w + 1].astype(np.float64)
+            u_ph = um[rows, 3 * w + 2].astype(np.float64)
+            fr = f_lo[rows] + (f_hi[rows] - f_lo[rows]) * (u_f ** gamma_f[rows])
+            th = 2.0 * np.pi * u_th
+            kx, ky = fr * np.cos(th), fr * np.sin(th)
+            r_lo = fr / f_lo[rows]
+            r_hi = fr / f_hi[rows]
+            bandpass = np.exp(-(r_hi ** beta[rows])) * (-np.expm1(-(r_lo ** beta[rows])))
+            amp = (fr ** (-alpha[rows])) * bandpass
+            arg = (2.0 * np.pi * (kx[:, None] * self.xp[None, :] + ky[:, None] * self.yp[None, :])
+                   + (2.0 * np.pi * u_ph)[:, None])
+            out[rows] += amp[:, None] * np.cos(arg)
         return out
 
-    def _apply_modal_dm_response(self, c_waves, n_top, rng):
-        """对波前系数施加非理想 DM 模态响应（增益不均、串扰、极性反接、死模态），返回实际 DM 相位系数。"""
-        cfg = self.cfg
-        m = len(c_waves)
-        a_dm = np.zeros_like(c_waves, dtype=np.float64)
-        for b in range(m):
-            nt = int(min(n_top[b], cfg.modal_n_max))
-            band_mask = (self.mode_n >= cfg.dm_n_min) & (self.mode_n <= nt)
-            cols = np.flatnonzero(band_mask)
-            kb = len(cols)
-            if kb == 0:
-                continue
-            cross_scale = cfg.dm_crosstalk * math.sqrt(20.0 / max(kb, 1))
-            R = rng.normal(0.0, cross_scale, size=(kb, kb)) if cross_scale > 0 else np.zeros((kb, kb))
-            R[np.arange(kb), np.arange(kb)] = rng.uniform(cfg.dm_gain_range[0], cfg.dm_gain_range[1], size=kb)
-            if rng.random() < cfg.dm_polarity_prob and kb > 0:
-                j = int(rng.integers(0, kb))
-                R[j, j] *= -1.0
-            if rng.random() < cfg.dm_dead_prob and kb > 0:
-                n_dead = max(1, int(round(0.08 * kb)))
-                dead = rng.choice(kb, size=min(n_dead, kb), replace=False)
-                R[:, dead] = 0.0
-            a_dm[b, cols] = R @ c_waves[b, cols]
-        return a_dm
+    def _raw_isotropic_field(self, us, rngs):
+        """径向对称核 (1+(2πf·ell)^2)^{-p} 滤波的各向同性随机场：从近像素粗糙场到全光瞳平滑起伏。"""
+        h = int(self.cfg.image_size)
+        m = len(us)
+        lo, hi = self.cfg.field_corr_range
+        ell = (lo * (hi / lo) ** us[:, 0].astype(np.float64)).reshape(m, 1, 1)
+        p = _lerp(1.0, 2.5, us[:, 1]).reshape(m, 1, 1)
+        z = np.stack([r.standard_normal((h, h), dtype=np.float32) for r in rngs], axis=0)
+        k2 = (2.0 * np.pi * self._fft_f[None] * ell) ** 2
+        filt = ((1.0 + k2) ** (-p)).astype(np.float32)
+        fld = sfft.irfft2(sfft.rfft2(z, axes=(-2, -1), workers=1) * filt,
+                          s=(h, h), axes=(-2, -1), workers=1)
+        return np.asarray(fld, dtype=np.float64)[:, self.compute_mask]
 
-    def _dm_modal_component(self, us, um_z, rng):
-        """可控阶数子空间 + 非理想响应矩阵 + 模态行程饱和的 DM 原始相位（rad）。"""
+    def _raw_localized_bumps(self, us, um, rngs):
+        """局部椭圆凸起/凹陷叠加（中心面积均匀、宽度跨尺度、随机朝向与轴比、高斯/紧支撑混合）。"""
         cfg = self.cfg
         m = len(us)
-        is_g = us[:, 0] < 0.5
-        raw = np.where(is_g[:, None], ndtri(_unit_rand(um_z)), 2.0 * um_z - 1.0)
-        n_top = np.clip(_randint_lhs(us[:, 1], cfg.dm_order_range[0], cfg.dm_order_range[1]),
-                        cfg.dm_n_min, cfg.modal_n_max)
-        gamma = _lerp(0.5, 1.7, us[:, 2])
-        band = (self.mode_n[None, :] >= cfg.dm_n_min) & (self.mode_n[None, :] <= n_top[:, None])
-        c = raw * (self.mode_n + 1)[None, :] ** (-gamma[:, None]) * band
-        cn = c / (np.max(np.abs(c), axis=1, keepdims=True) + 1e-12)
-        drive = _lerp(cfg.dm_stroke_drive_range[0], cfg.dm_stroke_drive_range[1], us[:, 3])
-        stroke = _lerp(cfg.dm_stroke_lim_range[0], cfg.dm_stroke_lim_range[1], us[:, 4])
-        c_clip = np.clip(drive[:, None] * cn, -stroke[:, None], stroke[:, None])
-        a_dm = self._apply_modal_dm_response(c_clip, n_top, rng)
-        return 2.0 * math.pi * (a_dm @ self.modes_pts)
+        n_b = _randint_lhs(us[:, 0], *cfg.bump_count_range)
+        w_lo, w_hi = cfg.bump_width_range
+        w_scale = w_lo * (w_hi / w_lo) ** us[:, 1].astype(np.float64)
+        spread = _lerp(0.2, 1.8, us[:, 2])
+        bg_ratio = np.where(us[:, 3] < 0.5, 0.0, _lerp(0.0, 0.5, us[:, 4]))
 
-    def _dm_influence_component(self, us, um_act, rng):
-        """离散执行器高斯影响函数面形（随机格距/旋转/偏移、空间相关/独立/棋盘打印残差、量化与饱和）。"""
-        cfg = self.cfg
-        m = len(us)
+        max_b = min(_MAX_BUMPS, int(round(cfg.bump_count_range[1])))
         out = np.zeros((m, self.cp_count), dtype=np.float64)
-        for b in range(m):
-            m_cells = int(_randint_lhs(us[b, 0], cfg.dm_actuators_range[0], cfg.dm_actuators_range[1]))
-            pitch = 2.4 / float(m_cells)
-            lim_i = int(math.ceil(1.25 / pitch))
-            jj, ii = np.meshgrid(np.arange(-lim_i, lim_i + 1), np.arange(-lim_i, lim_i + 1), indexing="ij")
-            ii, jj = ii.ravel(), jj.ravel()
-            order = np.lexsort((ii, jj))          # 固定按格点 (j,i) 排序，使命令列与格点稳定对应
-            ii, jj = ii[order], jj[order]
-            ox, oy = (us[b, 2] - 0.5) * pitch, (us[b, 3] - 0.5) * pitch
-            ang = 2.0 * math.pi * us[b, 1]
-            ca, sa = math.cos(ang), math.sin(ang)
-            x0 = ii * pitch + ox
-            y0 = jj * pitch + oy
-            ax = x0 * ca - y0 * sa
-            ay = x0 * sa + y0 * ca
-            keep = (ax * ax + ay * ay) <= 1.15 ** 2
-            ax, ay = ax[keep], ay[keep]
-            ii_k, jj_k = ii[keep], jj[keep]
-            j_cnt = len(ax)
-            if j_cnt > um_act.shape[1]:
-                raise RuntimeError(f"执行器数量 {j_cnt} 超出 u_m 分配列数 {um_act.shape[1]}，请减小 dm_actuators_range")
+        for j in range(max_b):
+            cc = um[:, j * 8:(j + 1) * 8].astype(np.float64)
+            r0 = 0.98 * np.sqrt(cc[:, 0])
+            a0 = 2.0 * np.pi * cc[:, 1]
+            bx, by = r0 * np.cos(a0), r0 * np.sin(a0)
+            wx = np.clip(w_scale * np.exp(spread * (cc[:, 2] - 0.5)), self.px, 1.2)
+            wy = np.clip(w_scale * np.exp(spread * (cc[:, 3] - 0.5)), self.px, 1.2)
+            ang = 2.0 * np.pi * cc[:, 4]
+            ca, sa = np.cos(ang)[:, None], np.sin(ang)[:, None]
+            dx = self.xp[None, :] - bx[:, None]
+            dy = self.yp[None, :] - by[:, None]
+            xr = ca * dx + sa * dy
+            yr = -sa * dx + ca * dy
+            r2 = (xr / wx[:, None]) ** 2 + (yr / wy[:, None]) ** 2
+            pmix = cc[:, 7:8]
+            prof = pmix * np.maximum(0.0, 1.0 - r2) ** 2 + (1.0 - pmix) * np.exp(-0.5 * r2)
+            mag = _lerp(0.2, 1.5, cc[:, 5] ** 2) * np.where(cc[:, 6] < 0.5, -1.0, 1.0) * (j < n_b)
+            out += mag[:, None] * prof
 
-            sig = _lerp(cfg.dm_sigma_ratio_range[0], cfg.dm_sigma_ratio_range[1], us[b, 4]) * pitch
-            dx = self.xp[None, :] - ax[:, None]
-            dy = self.yp[None, :] - ay[:, None]
-            IF = np.exp(-0.5 * (dx * dx + dy * dy) / max(sig * sig, 1e-12))
-
-            u = 2.0 * um_act[b, :j_cnt].astype(np.float64) - 1.0
-            if us[b, 5] < 0.4:
-                d2 = (ax[:, None] - ax[None, :]) ** 2 + (ay[:, None] - ay[None, :]) ** 2
-                ell = _lerp(0.3, 1.5, us[b, 6]) * pitch
-                u = np.exp(-0.5 * d2 / max(ell * ell, 1e-12)) @ u
-                u = u / (np.max(np.abs(u)) + 1e-12)
-            elif us[b, 5] >= 0.8:
-                patt = 1.0 - 2.0 * ((ii_k + jj_k) % 2).astype(np.float64)
-                w_pf = _lerp(0.4, 1.0, us[b, 7])
-                u = w_pf * patt + (1.0 - w_pf) * u
-                u = u / (np.max(np.abs(u)) + 1e-12)
-
-            b3 = _lerp(0.0, 0.3, us[b, 8])
-            u = (1.0 - b3) * u + b3 * u ** 3
-            drive = _lerp(cfg.dm_stroke_drive_range[0], cfg.dm_stroke_drive_range[1], us[b, 12])
-            stroke = _lerp(cfg.dm_stroke_lim_range[0], cfg.dm_stroke_lim_range[1], us[b, 9])
-            u = np.clip(drive * u, -stroke, stroke)
-            if us[b, 10] < cfg.dm_quant_prob:
-                levels = int(_randint_lhs(us[b, 11], cfg.dm_quant_levels_range[0], cfg.dm_quant_levels_range[1]))
-                levels = max(2, levels)
-                un = u / max(stroke, 1e-12)
-                u = (np.round((un + 1.0) * 0.5 * (levels - 1)) / (levels - 1) * 2.0 - 1.0) * stroke
-            gains = rng.uniform(cfg.dm_gain_range[0], cfg.dm_gain_range[1], size=j_cnt)
-            out[b] = (u * gains) @ IF
+        if np.any(bg_ratio > 0):
+            out_u, _ = self._unit_slope_phase(out)
+            bg_raw = self._raw_isotropic_field(us[:, 5:7], rngs)
+            bg_u, _ = self._unit_slope_phase(bg_raw)
+            return out_u + bg_ratio[:, None] * bg_u
         return out
 
-    def _ncpa_component(self, m, rng):
-        """静态非共路像差 NCPA：低中阶装调残余为主（n=2..5），去 tilt 后单位斜率 RMS。"""
-        mask = (self.mode_n >= 2) & (self.mode_n <= 5)
-        c = rng.normal(size=(m, int(mask.sum()))) * 0.5
-        phi = 2.0 * math.pi * (c @ self.modes_pts[mask])
-        phi_u, _ = self._unit_slope_phase(phi)
-        return phi_u
-
-    def _family_phi_pts(self, f_idx, u_s, u_m, rng):
-        name = PHASE_SOURCE_NAMES[f_idx]
+    def _raw_piecewise(self, us, um, rngs):
+        """随机分块相位：随机种子位置 Voronoi 图经 softmax(-d/tau) 连续插值（从锐利台阶到平滑相位）。"""
         cfg = self.cfg
-        m = len(u_s)
+        m = len(us)
+        max_k = min(_MAX_SEEDS, int(round(cfg.piecewise_seed_range[1])))
+        u3 = um[:, :3 * max_k].reshape(m, max_k, 3).astype(np.float64)
+        k_cnt = _randint_lhs(us[:, 0], *cfg.piecewise_seed_range)
+        tlo, thi = cfg.piecewise_tau_range
+        tau = tlo * (thi / tlo) ** us[:, 1].astype(np.float64)
+        hmode = us[:, 2]
+        bg_ratio = np.where(us[:, 3] < 0.5, 0.0, _lerp(0.0, 0.35, us[:, 4]))
 
-        if name == "turbulence":
-            if cfg.phase_mode == "turbulence":
-                # 与旧版 TurbulencePhaseScreen 完全一致的系数采样分布（n<=7，权重归一化后置零 tilt）
-                a_w = rng.normal(size=(m, self.K_eval)) * self._w7_legacy[None, :] * cfg.wavefront_rms_waves
-                return 2.0 * math.pi * (a_w @ self._modes7_pts)
-            return self._turbulence_component(u_s[:, 1:9], u_m[:, self.sl_m_turb], rng)
+        rr = np.sqrt(u3[:, :, 0])
+        aa = 2.0 * np.pi * u3[:, :, 1]
+        sx, sy = rr * np.cos(aa), rr * np.sin(aa)                 # [m, K] 圆盘内面积均匀种子
+        d = np.sqrt((self.xp[None, None, :] - sx[:, :, None]) ** 2
+                    + (self.yp[None, None, :] - sy[:, :, None]) ** 2 + 1e-12)
+        logits = -d / tau[:, None, None]
+        inactive = np.arange(max_k)[None, :] >= k_cnt[:, None]
+        logits[inactive] = -1e9
+        logits -= logits.max(axis=1, keepdims=True)
+        w = np.exp(logits)
+        w /= w.sum(axis=1, keepdims=True)
 
-        if name == "dm_modal":
-            return self._dm_modal_component(u_s[:, 1:9], u_m[:, self.sl_m_z], rng)
+        h_n = np.stack([np.clip(r.standard_normal(max_k), -2.5, 2.5) for r in rngs], axis=0)
+        h_u = 2.0 * u3[:, :, 2] - 1.0
+        h_b = np.where(u3[:, :, 2] < 0.5, -1.0, 1.0)
+        hm = hmode[:, None]
+        heights = np.where(hm < 0.35, h_n, np.where(hm < 0.7, h_u, h_b))
+        out = (w * heights[:, :, None]).sum(axis=1)
 
-        if name == "dm_influence":
-            return self._dm_influence_component(u_s[:, 1:17], u_m[:, self.sl_m_act], rng)
+        if np.any(bg_ratio > 0):
+            out_u, _ = self._unit_slope_phase(out)
+            bg_raw = self._raw_isotropic_field(us[:, 5:7], rngs)
+            bg_u, _ = self._unit_slope_phase(bg_raw)
+            return out_u + bg_ratio[:, None] * bg_u
+        return out
 
-        if name == "ao_mix":
-            # 自己的参数列：u_s[:,1:15]（14 列，局部下标 0..13）；子组件使用互不重叠的独立列切片
-            us_own = u_s[:, 1:15]
-            phi_atm_raw = self._turbulence_component(u_s[:, 16:24], u_m[:, self.sl_m_turb], rng)
-            phi_atm_u, _ = self._unit_slope_phase(phi_atm_raw)
-
-            ind_branch = us_own[:, 0] >= 0.65           # 65% 闭环式校正残余，35% 独立混合
-            k_corr = _lerp(-0.6, 2.2, us_own[:, 1])     # <0 反号助长，0 开环，~1 最佳校正，>1 过校正
-            f_dm = _lerp(0.15, 0.85, us_own[:, 2])
-            sgn = np.where(us_own[:, 3] < 0.5, -1.0, 1.0)
-            w_ind = _lerp(0.0, 0.6, us_own[:, 4])
-            ncpa_ratio = _lerp(cfg.ncpa_ratio_range[0], cfg.ncpa_ratio_range[1], us_own[:, 5])
-            n_top_fit = np.clip(_randint_lhs(us_own[:, 6], cfg.dm_order_range[0], cfg.dm_order_range[1]),
-                               cfg.dm_n_min, cfg.modal_n_max)
-            indep_act = (~ind_branch) & (us_own[:, 7] >= 0.5)
-
-            phi_dm_u = np.zeros_like(phi_atm_u)
-            sel_act = np.flatnonzero(indep_act)
-            if len(sel_act):
-                raw_act = self._dm_influence_component(
-                    u_s[sel_act][:, 32:48], u_m[sel_act][:, self.sl_m_act], rng)
-                phi_dm_u[sel_act], _ = self._unit_slope_phase(raw_act)
-            sel_mod = np.flatnonzero(~indep_act)
-            if len(sel_mod):
-                raw_mod = self._dm_modal_component(
-                    u_s[sel_mod][:, 24:32], u_m[sel_mod][:, self.sl_m_z], rng)
-                phi_dm_u[sel_mod], _ = self._unit_slope_phase(raw_mod)
-            phi_ncpa_u = self._ncpa_component(m, rng)
-
-            # 校正分支：把大气相位在 DM 可控子空间的最小二乘投影经非理想 DM 响应后相减，
-            # k_corr=1 且理想 R 时只剩带外拟合残差；k_corr>1 反号过校正；另叠加独立 DM 偏置与 NCPA。
-            c_atm_w = (phi_atm_u[:, self.pupil_cp] @ self.modes_pupil_pinv) / (2.0 * math.pi)
-            band_fit = (self.mode_n[None, :] >= cfg.dm_n_min) & (self.mode_n[None, :] <= n_top_fit[:, None])
-            a_dm_fit = self._apply_modal_dm_response(c_atm_w * band_fit, n_top_fit, rng)
-            phi_fit = 2.0 * math.pi * (a_dm_fit @ self.modes_pts)
-
-            phi_mix = np.empty_like(phi_atm_u)
-            cr = ~ind_branch
-            phi_mix[cr] = (phi_atm_u[cr] - k_corr[cr, None] * phi_fit[cr]
-                           + w_ind[cr, None] * phi_dm_u[cr])
-            ib = ind_branch
-            phi_mix[ib] = ((1.0 - f_dm[ib])[:, None] * phi_atm_u[ib]
-                           + (sgn[ib] * f_dm[ib])[:, None] * phi_dm_u[ib])
-            phi_mix = phi_mix + ncpa_ratio[:, None] * phi_ncpa_u
-            return phi_mix
-
-        if name == "freeform":
-            us = u_s[:, 1:]          # 局部 0.. 对应原列 1..
-            sub = np.minimum(3, np.floor(us[:, 0] * 4.0).astype(np.int64))   # LHS 保证四个子型数量差 <=1
-            out = np.zeros((m, self.cp_count), dtype=np.float64)
-            um_t = u_m[:, self.sl_m_turb]
-            um_f = um_t[:, self.Kp:self.Kp + self.n_fourier]
-            f = self.fourier_freq
-
-            s0 = np.flatnonzero(sub == 0)     # 高斯相关随机场
-            if len(s0):
-                sig_c = _lerp(cfg.freeform_corr_range[0], cfg.freeform_corr_range[1], us[s0, 1])
-                env = np.exp(-0.5 * (2.0 * math.pi * sig_c[:, None] * f[None, :]) ** 2)
-                cf = ndtri(_unit_rand(um_f[s0])) * env
-                out[s0] = cf @ self.fourier_modes
-
-            s1 = np.flatnonzero(sub == 1)     # 带通幂律谱（含蓝谱：alpha < 0 强调中高频）
-            if len(s1):
-                alpha = _lerp(-0.6, 1.4, us[s1, 2])
-                f_lo = _lerp(cfg.fourier_fmin_range[0], cfg.fourier_fmin_range[1], us[s1, 3])
-                f_hi = np.maximum(f_lo + 0.2,
-                                  _lerp(cfg.fourier_fmax_range[0], cfg.fourier_fmax_range[1], us[s1, 4]))
-                env = (f[None, :] ** (-alpha[:, None])
-                       * (1.0 - np.exp(-(f[None, :] / f_lo[:, None]) ** 4))
-                       * np.exp(-(f[None, :] / f_hi[:, None]) ** 8))
-                cf = ndtri(_unit_rand(um_f[s1])) * env
-                out[s1] = cf @ self.fourier_modes
-
-            s2 = np.flatnonzero(sub == 2)     # 平坦/稀疏高阶 Zernike（随机丢模态 + 连续旋转）
-            if len(s2):
-                gamma = _lerp(-0.3, 1.2, us[s2, 5])
-                keep = _lerp(0.15, 1.0, us[s2, 6])
-                um_z = um_t[s2, :self.Kp]
-                sparse = (um_z < keep[:, None]).astype(np.float64)
-                band = (self.mode_n[None, :] >= 2)
-                c_w = (2.0 * um_z - 1.0) * sparse * band * (self.mode_n + 1)[None, :] ** (-gamma[:, None])
-                c_rot = _rotate_zernike_coefs(c_w, self.names, 2.0 * math.pi * us[s2, 7])
-                out[s2] = 2.0 * math.pi * (c_rot @ self.modes_pts)
-
-            s3 = np.flatnonzero(sub == 3)     # 连续方向/频率随机正弦波叠加（打破固定基方向偏好）
-            if len(s3):
-                um_b = u_m[s3][:, self.sl_m_bump]
-                for j_local, row_i in enumerate(s3):
-                    n_w = int(_randint_lhs(us[row_i, 8], 3, 12))
-                    phi_acc = np.zeros(self.cp_count, dtype=np.float64)
-                    for w_i in range(n_w):
-                        cols = um_b[j_local, w_i * 12:(w_i + 1) * 12]
-                        fw = _lerp(0.4, min(3.3, self.f_max_basis), cols[0])
-                        ang = 2.0 * math.pi * cols[1]
-                        phase0 = 2.0 * math.pi * cols[2]
-                        amp = (1.0 if cols[3] >= 0.5 else -1.0) * _lerp(0.4, 1.2, cols[4])
-                        kx, ky = fw * math.cos(ang), fw * math.sin(ang)
-                        phi_acc += amp * np.cos(2.0 * math.pi * (kx * self.xp + ky * self.yp) + phase0)
-                    out[row_i] = phi_acc
-            return out
-
-        if name == "localized":
-            us = u_s[:, 1:]
-            n_b = _randint_lhs(us[:, 0], 1, 12)
-            is_cluster = us[:, 1] < 0.35
-            rc = 0.8 * np.sqrt(us[:, 2])
-            thc = 2.0 * math.pi * us[:, 3]
-            cx_c, cy_c = rc * np.cos(thc), rc * np.sin(thc)
-            same_sign = us[:, 4] < 0.3
-            bg_ratio = _lerp(0.0, 0.5, us[:, 5])
-            w_lo, w_hi = cfg.localized_width_range
-            um_b = u_m[:, self.sl_m_bump]
-
-            centers_x = np.empty((m, 12), dtype=np.float64)
-            centers_y = np.empty((m, 12), dtype=np.float64)
-            widths_x = np.empty((m, 12), dtype=np.float64)
-            widths_y = np.empty((m, 12), dtype=np.float64)
-            amps = np.zeros((m, 12), dtype=np.float64)
-            for j in range(12):
-                cc = um_b[:, j * 12:(j + 1) * 12]
-                bx0 = 0.90 * np.sqrt(cc[:, 0]) * np.cos(2.0 * math.pi * cc[:, 1])
-                by0 = 0.90 * np.sqrt(cc[:, 0]) * np.sin(2.0 * math.pi * cc[:, 1])
-                bx1 = cx_c + 0.32 * np.sqrt(cc[:, 4]) * np.cos(2.0 * math.pi * cc[:, 5])
-                by1 = cy_c + 0.32 * np.sqrt(cc[:, 4]) * np.sin(2.0 * math.pi * cc[:, 5])
-                bx = np.where(is_cluster, bx1, bx0)
-                by = np.where(is_cluster, by1, by0)
-                rr = np.hypot(bx, by)
-                shrink = np.minimum(1.0, 0.93 / np.maximum(rr, 1e-12))
-                centers_x[:, j], centers_y[:, j] = bx * shrink, by * shrink
-                widths_x[:, j] = _lerp(w_lo, w_hi, cc[:, 6])
-                widths_y[:, j] = _lerp(w_lo, w_hi, cc[:, 7])
-                sgn = np.where(same_sign, 1.0, np.where(cc[:, 9] < 0.5, -1.0, 1.0))
-                amps[:, j] = np.where(j < n_b, sgn * _lerp(0.3, 1.2, cc[:, 10]), 0.0)
-
-            out = np.zeros((m, self.cp_count), dtype=np.float64)
-            for b in range(m):
-                idx_b = np.flatnonzero(amps[b] != 0.0)
-                if len(idx_b) == 0:
-                    continue
-                phi_b = np.zeros(self.cp_count, dtype=np.float64)
-                for j in idx_b:
-                    dx = self.xp - centers_x[b, j]
-                    dy = self.yp - centers_y[b, j]
-                    phi_b += amps[b, j] * np.exp(-0.5 * ((dx / widths_x[b, j]) ** 2
-                                                        + (dy / widths_y[b, j]) ** 2))
-                out[b] = phi_b
-
-            if np.any(bg_ratio > 1e-6):
-                phi_bg_raw = self._turbulence_component(u_s[:, 48:56], u_m[:, self.sl_m_turb], rng)
-                phi_bg_u, _ = self._unit_slope_phase(phi_bg_raw)
-                phi_loc_u, _ = self._unit_slope_phase(out)
-                return phi_loc_u + bg_ratio[:, None] * phi_bg_u
-            return out
-
-        raise ValueError(f"未知相位族索引 {f_idx} ({name})")
+    def _family_phi_pts(self, f_idx, us, um, rngs):
+        """由形态层索引生成原始自由相位（us 为 `u_s[:, 1:]` 局部列切片）。"""
+        name = PHASE_SOURCE_NAMES[int(f_idx)] if not isinstance(f_idx, str) else f_idx
+        if name == "spectral":
+            return self._raw_spectral(us, um[:, self.sl_m_wave], rngs)
+        if name == "isotropic_field":
+            return self._raw_isotropic_field(us, rngs)
+        if name == "localized_bumps":
+            return self._raw_localized_bumps(us, um[:, self.sl_m_bump], rngs)
+        if name == "piecewise":
+            return self._raw_piecewise(us, um[:, self.sl_m_seed], rngs)
+        if name == "free_mix":
+            # 子切片严格不重叠：0:12 spectral、12:24 field、24:36 bumps、36:48 piecewise、48:53 权重参数
+            p_spec, _ = self._unit_slope_phase(
+                self._raw_spectral(us[:, 0:12], um[:, self.sl_m_wave], rngs))
+            p_fld, _ = self._unit_slope_phase(self._raw_isotropic_field(us[:, 12:24], rngs))
+            p_bmp, _ = self._unit_slope_phase(
+                self._raw_localized_bumps(us[:, 24:36], um[:, self.sl_m_bump], rngs))
+            p_pcw, _ = self._unit_slope_phase(
+                self._raw_piecewise(us[:, 36:48], um[:, self.sl_m_seed], rngs))
+            comps = np.stack([p_spec, p_fld, p_bmp, p_pcw], axis=1)      # [m, 4, P]
+            q = _lerp(0.5, 4.0, us[:, 52])                                # 单纯形稀疏/均匀程度指数
+            wr = np.power(np.clip(us[:, 48:52].astype(np.float64), 0.0, 1.0), q[:, None])
+            w = wr / np.maximum(wr.sum(axis=1, keepdims=True), 1e-12)
+            return (w[:, :, None] * comps).sum(axis=1)
+        raise ValueError(f"未知自由相位层 '{name}'")
 
     # ---------------- 成像 ----------------
     def _psf_batch(self, phi_rad):
@@ -1175,68 +970,78 @@ class GeneralPhaseSimulator:
         inten /= (inten.max(axis=(1, 2), keepdims=True) + 1e-12)
         return inten
 
-    def render_images(self, phi_rad, rng, chunk=32):
+    def render_images(self, phi_rad, rng=None, chunk=32, row_rngs=None):
         """由净残余相位 `[N, H, W]`（rad，已去 tilt）渲染带域随机化的 PSF 对 `[N, 2, H, W]` float32。
 
         在焦 / 离焦各自独立做模糊、曝光、杂光、机械漂移、噪声、质心归中与归中残差偏移，
         与实测读图后处理顺序一致；离焦相位只加在第二通道，不改变波前斜率标签。
+        每帧使用独立的子随机流（`row_rngs` 或由 `rng` 依次派生），因此成像结果与分批大小无关。
         """
         cfg = self.cfg
         phi = np.asarray(phi_rad, dtype=np.float32)
-        single = phi.ndim == 2
-        if single:
+        if phi.ndim == 2:
             phi = phi[None]
         n = len(phi)
+        if row_rngs is None:
+            base_rng = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
+            row_rngs = [np.random.default_rng(s) for s in base_rng.integers(0, 2 ** 32, size=(n, 4))]
         images = np.empty((n, 2, cfg.image_size, cfg.image_size), dtype=np.float32)
         j_def = cfg.defocus_jitter
 
         for s in range(0, n, chunk):
             e = min(n, s + chunk)
             b = e - s
-            def_b = cfg.defocus * rng.uniform(1.0 - j_def, 1.0 + j_def, size=b).astype(np.float32)
-            dph = def_b[:, None, None] * self._defocus_shape[None]
+            rr = row_rngs[s:e]
+            def_b = np.array([r.uniform(cfg.defocus * (1.0 - j_def), cfg.defocus * (1.0 + j_def))
+                              for r in rr], dtype=np.float32)[:, None, None]
+            dph = def_b * self._defocus_shape[None]
             both_phi = np.concatenate([phi[s:e], phi[s:e] + dph], axis=0)
             both_i = self._psf_batch(both_phi)
 
             if cfg.blur_sigma_max > 0:
-                sig_both = np.concatenate([rng.uniform(0.0, cfg.blur_sigma_max, size=b),
-                                           rng.uniform(0.0, cfg.blur_sigma_max, size=b)])
+                sig_both = np.array([r.uniform(0.0, cfg.blur_sigma_max) for r in rr]
+                                   + [r.uniform(0.0, cfg.blur_sigma_max) for r in rr], dtype=np.float64)
                 both_i = _gaussian_blur_batch_torch(both_i, sig_both)
                 both_i /= (both_i.max(axis=(1, 2), keepdims=True) + 1e-12)
 
             i1, i2 = both_i[:b].copy(), both_i[b:].copy()
-            exp1 = rng.uniform(cfg.exposure_min, cfg.exposure_max, size=(b, 1, 1)).astype(np.float32)
-            exp2 = rng.uniform(cfg.exposure_min, cfg.exposure_max, size=(b, 1, 1)).astype(np.float32)
+            exp1 = np.array([r.uniform(cfg.exposure_min, cfg.exposure_max) for r in rr],
+                            dtype=np.float32)[:, None, None]
+            exp2 = np.array([r.uniform(cfg.exposure_min, cfg.exposure_max) for r in rr],
+                            dtype=np.float32)[:, None, None]
             if cfg.bg_max > 0:
-                bg = rng.uniform(0.0, cfg.bg_max, size=(b, 1, 1)).astype(np.float32)
-                ga = rng.uniform(-0.3, 0.3, size=(b, 1, 1)).astype(np.float32)
-                i1 = i1 * exp1 + bg * (1.0 + ga * self._bg_x)
-                i2 = i2 * exp2 + bg * (1.0 - ga * self._bg_x)
+                bg1 = np.array([r.uniform(0.0, cfg.bg_max) for r in rr], dtype=np.float32)[:, None, None]
+                bg2 = np.array([r.uniform(0.0, cfg.bg_max) for r in rr], dtype=np.float32)[:, None, None]
+                ga1 = np.array([r.uniform(-0.3, 0.3) for r in rr], dtype=np.float32)[:, None, None]
+                ga2 = np.array([r.uniform(-0.3, 0.3) for r in rr], dtype=np.float32)[:, None, None]
+                i1 = i1 * exp1 + bg1 * (1.0 + ga1 * self._bg_x)
+                i2 = i2 * exp2 + bg2 * (1.0 - ga2 * self._bg_x)
             else:
                 i1, i2 = i1 * exp1, i2 * exp2
 
             pairs = np.empty((b, 2, cfg.image_size, cfg.image_size), dtype=np.float32)
             nj = cfg.noise_jitter
             for j in range(b):
+                rj = rr[j]
                 im1, im2 = i1[j], i2[j]
                 if cfg.shift and cfg.max_shift_px > 0:
                     r1 = _r_energy_from_map(self._rr_int, im1, 0.99)
                     r2 = _r_energy_from_map(self._rr_int, im2, 0.99)
                     lim1 = max(0, min(int(cfg.max_shift_px), cfg.image_size // 2 - r1 - 3))
                     lim2 = max(0, min(int(cfg.max_shift_px), cfg.image_size // 2 - r2 - 3))
-                    dy1, dx1 = rng.integers(-lim1, lim1 + 1, 2) if lim1 > 0 else (0, 0)
-                    dy2, dx2 = rng.integers(-lim2, lim2 + 1, 2) if lim2 > 0 else (0, 0)
+                    dy1, dx1 = rj.integers(-lim1, lim1 + 1, 2) if lim1 > 0 else (0, 0)
+                    dy2, dx2 = rj.integers(-lim2, lim2 + 1, 2) if lim2 > 0 else (0, 0)
                     im1, im2 = _shift_zero(im1, int(dy1), int(dx1)), _shift_zero(im2, int(dy2), int(dx2))
                 if cfg.noise_std > 0:
-                    ns1 = cfg.noise_std * rng.uniform(1.0 - nj, 1.0 + nj)
-                    ns2 = cfg.noise_std * rng.uniform(1.0 - nj, 1.0 + nj)
-                    im1 = im1 + rng.normal(0.0, ns1, im1.shape).astype(np.float32)
-                    im2 = im2 + rng.normal(0.0, ns2, im2.shape).astype(np.float32)
+                    ns1 = cfg.noise_std * rj.uniform(1.0 - nj, 1.0 + nj)
+                    ns2 = cfg.noise_std * rj.uniform(1.0 - nj, 1.0 + nj)
+                    im1 = im1 + rj.normal(0.0, ns1, im1.shape).astype(np.float32)
+                    im2 = im2 + rj.normal(0.0, ns2, im2.shape).astype(np.float32)
                 if cfg.shot_noise > 0:
                     sn1 = cfg.shot_noise * np.sqrt(np.clip(im1, 0.0, None))
                     sn2 = cfg.shot_noise * np.sqrt(np.clip(im2, 0.0, None))
-                    im1 = im1 + sn1 * rng.normal(size=im1.shape).astype(np.float32)
-                    im2 = im2 + sn2 * rng.normal(size=im2.shape).astype(np.float32)
+                    im1 = im1 + sn1 * rj.normal(size=im1.shape).astype(np.float32)
+                    im2 = im2 + sn2 * rj.normal(size=im2.shape).astype(np.float32)
                 pairs[j, 0] = np.clip(im1, 0.0, None)
                 pairs[j, 1] = np.clip(im2, 0.0, None)
 
@@ -1245,23 +1050,32 @@ class GeneralPhaseSimulator:
                                           cfg.center_thr).reshape(pairs.shape)
             if cfg.center_residual_px > 0:
                 flat = pairs.reshape(2 * b, cfg.image_size, cfg.image_size)
-                dys = rng.uniform(-cfg.center_residual_px, cfg.center_residual_px, size=2 * b)
-                dxs = rng.uniform(-cfg.center_residual_px, cfg.center_residual_px, size=2 * b)
+                cr = cfg.center_residual_px
+                # pairs 布局为 (b, 2, H, W)，reshape 后按样本×通道交错，因此残差偏移也用 (b, 2) 对齐
+                dys = np.array([[r.uniform(-cr, cr) for _ in range(2)] for r in rr]).reshape(-1)
+                dxs = np.array([[r.uniform(-cr, cr) for _ in range(2)] for r in rr]).reshape(-1)
                 pairs = _bilinear_shift_batch(flat, dys, dxs).reshape(pairs.shape)
             images[s:e] = pairs
         return images
 
     # ---------------- 批量与单帧生成 ----------------
-    def _generate_chunk(self, f_idx, u_s, u_m, log_amp, rng):
-        target_vrms = self._target_slope_rms(u_s, log_amp)
-        raw_phi = self._family_phi_pts(int(f_idx), u_s, u_m, rng)
+    def _generate_chunk(self, f_idx, u_s, u_m):
+        """纯函数式生成一批样本：相位、标签、图像都只由 `(f_idx, u_s, u_m)` 决定，与批大小/顺序无关。"""
+        f_idx = int(f_idx)
+        target_vrms = self._target_slope_rms(u_s)
+        rngs = self._row_rngs(u_s, u_m, tag=int(f_idx))
+        raw_phi = self._family_phi_pts(f_idx, u_s[:, 1:], u_m, rngs)
         phi_pts, labels, coefs, stats = self._finalize_phi_pts(raw_phi, target_vrms)
         phi_full = self.phase_to_full(phi_pts)
-        images = self.render_images(phi_full, rng)
+        img_rngs = self._row_rngs(u_s, u_m, tag=1000 + f_idx)
+        images = self.render_images(phi_full, row_rngs=img_rngs)
         return images, labels, coefs, stats
 
     def generate(self, n, seed=0, source_weights=None, chunk_size=32):
-        """批量生成（族内连续成批计算，结果写回全局随机位置），返回张量与每样本统计信息。"""
+        """批量生成（层内连续成批计算，结果写回全局随机位置），返回张量与每样本统计信息。"""
+        if self.cfg.phase_mode != "free":
+            raise ValueError("GeneralPhaseSimulator 用于自由任意相位分布；纯湍流请用 "
+                             "make_simulated_dataset(..., phase_mode='turbulence')")
         n = int(n)
         if n < 1:
             raise ValueError("生成样本数 n 必须 >=1")
@@ -1274,14 +1088,13 @@ class GeneralPhaseSimulator:
                      for k in ("slope_rms", "phase_rms_waves", "zernike_fit_resid")}
         sources = np.empty(n, dtype="U16")
 
-        rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0x5EED]))
         cs = max(1, int(chunk_size))
         for f_idx, sname in enumerate(PHASE_SOURCE_NAMES):
             idx_all = np.flatnonzero(plan.source_ids == f_idx)
             for st in range(0, len(idx_all), cs):
                 idx = idx_all[st:st + cs]
                 im, sl, cf, st_dict = self._generate_chunk(
-                    f_idx, plan.u_s[idx], plan.u_m[idx], plan.log_amp[idx], rng)
+                    f_idx, plan.u_s[idx], plan.u_m[idx])
                 images[idx] = im
                 slopes[idx] = sl
                 coefs[idx] = cf
@@ -1295,37 +1108,35 @@ class GeneralPhaseSimulator:
                     **all_stats)
         return (torch.from_numpy(images), torch.from_numpy(slopes), torch.from_numpy(coefs), info)
 
-    def sample_one(self, source, u_s, u_m, log_amp, rng):
-        """由外部计划给定的单行参数生成单帧（供在线数据集无状态、多进程安全调用）。"""
+    def sample_one(self, source, u_s, u_m):
+        """由外部计划给定的单行参数生成单帧（供在线数据集无状态、多进程安全调用；与批量结果一致）。"""
         f_idx = PHASE_SOURCE_NAMES.index(source) if isinstance(source, str) else int(source)
-        im, sl, _, _ = self._generate_chunk(
-            f_idx, np.asarray(u_s, dtype=np.float32).reshape(1, -1),
-            np.asarray(u_m, dtype=np.float32).reshape(1, -1),
-            np.asarray([log_amp], dtype=bool), rng)
+        us_row = np.asarray(u_s, dtype=np.float32).reshape(1, -1)
+        um_row = np.asarray(u_m, dtype=np.float32).reshape(1, -1)
+        im, sl, _, _ = self._generate_chunk(f_idx, us_row, um_row)
         return im[0], sl[0]
 
     def simulate_phases(self, source, n=16, seed=0):
-        """便捷接口：生成指定族的 `(phi_full [N,H,W] rad, slopes [N,2N])`，便于物理一致性与自定义实验。"""
-        if self.cfg.phase_mode == "turbulence" and source != "turbulence":
-            raise ValueError("phase_mode='turbulence' 时只能采样 turbulence 相位源")
+        """便捷接口：生成指定形态层的 `(phi_full [N,H,W] rad, slopes [N,2N])`，便于物理一致性与自定义实验。"""
+        if self.cfg.phase_mode != "free":
+            raise ValueError("simulate_phases 仅用于自由相位模式（phase_mode='free'）")
         f_idx = PHASE_SOURCE_NAMES.index(source)
         plan = self.make_plan(int(n), np.random.SeedSequence(int(seed)),
                               source_weights={source: 1.0})
-        u_s = plan.u_s[plan.source_ids == f_idx]
-        u_m = plan.u_m[plan.source_ids == f_idx]
-        la = plan.log_amp[plan.source_ids == f_idx]
-        rng = np.random.default_rng(int(seed) + 12345)
-        raw = self._family_phi_pts(f_idx, u_s, u_m, rng)
-        phi_pts, labels, _, _ = self._finalize_phi_pts(raw, self._target_slope_rms(u_s, la))
+        sel = plan.source_ids == f_idx
+        u_s, u_m = plan.u_s[sel], plan.u_m[sel]
+        rngs = self._row_rngs(u_s, u_m, tag=f_idx)
+        raw = self._family_phi_pts(f_idx, u_s[:, 1:], u_m, rngs)
+        phi_pts, labels, _, _ = self._finalize_phi_pts(raw, self._target_slope_rms(u_s))
         return self.phase_to_full(phi_pts), labels
 
 
 class OnlineHartmannSimDataset(Dataset):
-    """按 epoch 重新分层的在线 PSF→斜率仿真数据集（按需计算、不占全量图像内存）。
+    """按 epoch 重新分层的在线自由相位 PSF→斜率仿真数据集（按需计算、不占全量图像内存）。
 
-    - 每个 epoch 调用 `set_epoch(ep)` 后，重新生成精确族配额的源标签与各相位族独立的 LHS 参数表；
-    - `__getitem__(idx)` 只依赖 `(seed, epoch, idx)` 与当前 epoch 计划，与访问顺序、worker 划分无关：
-      多进程 shuffle 下结果完全可复现，且同一 epoch 内不会重复同一参数点；
+    - 每个 epoch 调用 `set_epoch(ep)` 后，重新生成精确层配额的源标签与各形态层独立的 LHS 参数表；
+    - `__getitem__(idx)` 的斜率标签严格只依赖 `(seed, epoch, idx)` 对应的计划参数，与访问顺序、
+      worker 划分、批量大小无关；同一 epoch 内不会重复同一参数点；
     - 与 `num_workers > 0` 配合时保持 DataLoader `persistent_workers=False`（本仓库 hartmann
       DataLoader 默认即如此），训练循环每轮调用 `set_epoch(ep)` 即可让 worker 看到新计划。
     """
@@ -1336,6 +1147,8 @@ class OnlineHartmannSimDataset(Dataset):
         if self.n < 1 or self.seed < 0:
             raise ValueError("n 必须 >=1 且 seed 必须非负")
         self.cfg = cfg if isinstance(cfg, HartmannSimConfig) else HartmannSimConfig(**(cfg or {}))
+        if self.cfg.phase_mode != "free":
+            raise ValueError("OnlineHartmannSimDataset 仅用于自由相位模式（phase_mode='free'）")
         self._source_weights_override = source_weights
         self.epoch = 0
         self._sim = GeneralPhaseSimulator(self.cfg, seed=self.seed)
@@ -1359,9 +1172,6 @@ class OnlineHartmannSimDataset(Dataset):
         ss = np.random.SeedSequence([self.seed, self.epoch, 0xA0])
         plan = self._get_sim().make_plan(self.n, ss, source_weights=self._source_weights_override)
         self._plan = plan
-        self._seeds = np.random.default_rng(ss.spawn(1)[0]).integers(
-            0, 2 ** 31 - 1, size=(self.n, 2), dtype=np.int64)
-        self._batch_counter = 0
         self.sources = np.asarray(PHASE_SOURCE_NAMES, dtype="U16")[plan.source_ids]
 
     def __getitem__(self, idx):
@@ -1372,12 +1182,11 @@ class OnlineHartmannSimDataset(Dataset):
             raise IndexError(f"索引 {idx} 超出数据集长度 {self.n}")
         sim = self._get_sim()
         p = self._plan
-        rng = np.random.default_rng([int(self._seeds[idx, 0]), int(self._seeds[idx, 1])])
-        im, sl = sim.sample_one(int(p.source_ids[idx]), p.u_s[idx], p.u_m[idx], p.log_amp[idx], rng)
+        im, sl = sim.sample_one(int(p.source_ids[idx]), p.u_s[idx], p.u_m[idx])
         return torch.from_numpy(im), torch.from_numpy(sl)
 
     def __getitems__(self, indices):
-        """PyTorch DataLoader 批量取数钩子：按相位族分组做批量矩阵乘法与批量 FFT（兼容 shuffle=True）。"""
+        """PyTorch DataLoader 批量取数钩子：按形态层分组做批量矩阵乘法与批量 FFT（兼容 shuffle=True）。"""
         sim = self._get_sim()
         p = self._plan
         h = int(self.cfg.image_size)
@@ -1389,18 +1198,14 @@ class OnlineHartmannSimDataset(Dataset):
             if not inds:
                 continue
             src = np.asarray([int(p.source_ids[i]) for i in inds], dtype=np.int64)
-            # 批次噪声流种子由 (seed, epoch, 本 epoch 内批序号) 决定；同一 epoch 重跑顺序一致时可复现
-            rng = np.random.default_rng([int(self.seed), self.epoch, self._batch_counter])
-            self._batch_counter += 1
             imgs = np.empty((len(inds), 2, h, h), dtype=np.float32)
             slopes = np.empty((len(inds), 2 * ns), dtype=np.float32)
             u_s_rows = p.u_s[inds]
             u_m_rows = p.u_m[inds]
-            la_rows = p.log_amp[inds]
             for f_idx in np.unique(src):
                 pos = np.flatnonzero(src == f_idx)
                 im_g, sl_g, _, _ = sim._generate_chunk(
-                    int(f_idx), u_s_rows[pos], u_m_rows[pos], la_rows[pos], rng)
+                    int(f_idx), u_s_rows[pos], u_m_rows[pos])
                 imgs[pos] = im_g
                 slopes[pos] = sl_g
             results.extend((torch.from_numpy(imgs[j]), torch.from_numpy(slopes[j]))
@@ -1421,23 +1226,23 @@ def build_hartmann_sim_config(base=None, overrides=None):
 def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
                            defocus=4.0, noise_std=0.002, wavefront_rms_waves=0.4,
                            shift=True, center=True, center_thr=0.05, num_subap=148,
-                           phase_mode="universal", sim_config=None, source_weights=None,
+                           phase_mode="free", sim_config=None, source_weights=None,
                            chunk_size=32):
-    """生成 PSF 在焦/离焦图像对与 148 子孔径斜率仿真数据集。
+    """生成 PSF 在焦/离焦图像对与 `num_subap` 子孔径斜率仿真数据集。
 
-    默认 `phase_mode="universal"`：生成覆盖大气湍流、变形镜模态响应、变形镜离散执行器面形、
-    大气+DM+NCPA 混合残余、非湍流自由相位与局部凹凸缺陷的六族分层均匀样本，标签与净相位严格同源。
-    传 `phase_mode="turbulence"` 且不传 `sim_config` / `source_weights` 时，逐位返回旧版纯 Kolmogorov
-    湍流结果。`sim_config` 可以是 `HartmannSimConfig`、dict（`--sim_set` 解析结果）或其字段字典，
-    其优先级高于同名函数形参默认值。
+    默认 `phase_mode="free"`：把相位视为光瞳上的任意二维函数，在 5 个纯数学形态层上做
+    精确配额 + 层内 LHS 分层 + 斜率幅值对数均匀采样，不假设大气湍流或变形镜模型，
+    标签与送入衍射的净相位严格同源。传 `phase_mode="turbulence"`（或 `sim_config` 中指定）
+    时始终逐位调用旧版 `_make_turbulence_simulated_dataset`。`sim_config` 可以是
+    `HartmannSimConfig`、dict（`--sim_set` 解析结果）或其字段字典，优先级高于同名函数形参默认值。
 
     Returns:
         images: torch float32 `[N, 2, H, W]`（在焦 + 离焦，默认已加噪与质心归中，与实测预处理一致）
         slopes: torch float32 `[N, 2*num_subap]`（`[x0, y0, ...]`，rad / 单位光瞳半径）
         coefs:  torch float32 `[N, 36]`（真值斜率最小二乘投影到 n_max=7 Zernike 基的系数，供波前评估；
                 非 Zernike 相位分量真实保留在 `slopes` 标签里，不强行用 Zernike 近似标签）
-        meta:   dict（含 `sources` 逐样本相位族、`slope_rms`、`phase_rms_waves`、`zernike_fit_resid`、
-                `source_counts`、`source_weights`、`sim_config` 等）
+        meta:   dict（自由相位含 `sources` 逐样本形态层、`slope_rms`、`phase_rms_waves`、
+                `zernike_fit_resid`、`source_counts`、`source_weights`、`sim_config` 等）
     """
     legacy_direct = dict(
         image_size=image_size, extent=extent, d_over_r0=d_over_r0, defocus=defocus,
@@ -1445,7 +1250,6 @@ def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
         center=center, center_thr=center_thr, num_subap=num_subap,
     )
 
-    # 纯湍流且无额外覆盖：保留旧函数逐位兼容路径
     if isinstance(sim_config, HartmannSimConfig):
         eff_phase_mode = sim_config.phase_mode
     elif sim_config is not None:
@@ -1453,23 +1257,27 @@ def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
     else:
         eff_phase_mode = phase_mode
 
-    if eff_phase_mode == "turbulence" and sim_config is None and source_weights is None:
-        X, Y, C, meta = _make_turbulence_simulated_dataset(n, seed=seed, **legacy_direct)
+    if eff_phase_mode == "turbulence":
+        cfg_t = build_hartmann_sim_config(
+            base=dict(legacy_direct, phase_mode="turbulence"), overrides=sim_config)
+        leg_kw = {k: getattr(cfg_t, k) for k in legacy_direct}
+        X, Y, C, meta = _make_turbulence_simulated_dataset(n, seed=seed, **leg_kw)
         s2 = Y.reshape(n, -1, 2).numpy().astype(np.float64)
-        meta.update(phase_mode="turbulence", n_max=7, source_names=list(PHASE_SOURCE_NAMES),
+        meta.update(phase_mode="turbulence", n_max=7, source_names=["turbulence"],
                     sources=np.array(["turbulence"] * int(n), dtype="U16"),
-                    source_weights={k: (1.0 if k == "turbulence" else 0.0) for k in PHASE_SOURCE_NAMES},
-                    source_counts={k: (int(n) if k == "turbulence" else 0) for k in PHASE_SOURCE_NAMES},
+                    source_weights={"turbulence": 1.0},
+                    source_counts={"turbulence": int(n)},
                     slope_rms=np.sqrt((s2 ** 2).sum(-1).mean(1)).astype(np.float32),
-                    sim_config=dict(legacy_direct, phase_mode="turbulence"))
+                    sim_config=asdict(cfg_t))
         return X, Y, C, meta
 
     if isinstance(sim_config, HartmannSimConfig):
         cfg = sim_config
     else:
-        # sim_config 显式覆盖优先于函数默认形参
         cfg = build_hartmann_sim_config(base=dict(legacy_direct, phase_mode=phase_mode),
                                         overrides=sim_config)
+    if cfg.phase_mode != "free":
+        raise ValueError(f"非预期 phase_mode '{cfg.phase_mode}'")
 
     sim = GeneralPhaseSimulator(cfg, seed=seed)
     X, Y, C, info = sim.generate(n, seed=seed, source_weights=source_weights, chunk_size=chunk_size)
@@ -1477,7 +1285,7 @@ def make_simulated_dataset(n, image_size=256, seed=0, extent=4.8, d_over_r0=3.0,
                 image_size=cfg.image_size, shift_limit=int(cfg.max_shift_px),
                 noise_std=cfg.noise_std, shift=cfg.shift, center=cfg.center,
                 center_thr=cfg.center_thr, num_subap=cfg.num_subap, mode_names=sim.eval_names,
-                simulated=True, phase_mode=cfg.phase_mode, n_max=7, modal_n_max=cfg.modal_n_max,
+                simulated=True, phase_mode=cfg.phase_mode, n_max=7,
                 source_names=list(PHASE_SOURCE_NAMES), sources=info["sources"],
                 source_weights=info["source_weights"], source_counts=info["source_counts"],
                 slope_rms=info["slope_rms"], phase_rms_waves=info["phase_rms_waves"],

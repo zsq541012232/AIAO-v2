@@ -89,10 +89,10 @@ def add_pretrain_args(p):
     p.add_argument("--image_size", type=int, default=256)
     p.add_argument("--sim_set", action="append", default=[],
                    help="覆盖仿真配置字段：hartmann→HartmannSimConfig，shack→ShackSimConfig，"
-                        "如 --sim_set slope_rms_range='[0.4,16.0]'（可重复）")
-    p.add_argument("--phase_mode", choices=["universal", "turbulence"], default="universal",
-                   help="hartmann 仿真相位分布：universal=湍流+变形镜+自由相位六族分层均匀（默认）；"
-                        "turbulence=纯大气湍流相位")
+                        "如 --sim_set slope_rms_range='[0.4,30.0]'（可重复）")
+    p.add_argument("--phase_mode", choices=["free", "turbulence"], default="free",
+                   help="hartmann 仿真相位分布：free=自由任意相位函数空间分层均匀（默认，不假设大气/变形镜先验）；"
+                        "turbulence=纯大气湍流（旧版逐位一致路径）")
     p.add_argument("--img_scale", type=str, default=None)
     p.add_argument("--no_center", action="store_true")
     p.add_argument("--center_thr", type=float, default=0.05)
@@ -255,12 +255,12 @@ def build_task(args, init_weights=None):
         if explicit_cli("--no_center"):
             sim_ov["center"] = False
         if explicit_cli("--phase_mode") or "phase_mode" not in sim_ov:
-            sim_ov["phase_mode"] = getattr(args, "phase_mode", None) or "universal"
+            sim_ov["phase_mode"] = getattr(args, "phase_mode", None) or "free"
         kw = dict(extent=args.extent, noise_std=args.noise, defocus=args.defocus,
                   wavefront_rms_waves=args.wavefront, shift=not args.no_shift,
                   img_scale=img_scale, center=not args.no_center,
                   center_thr=args.center_thr, num_subap=args.num_subap,
-                  phase_mode=sim_ov.get("phase_mode", "universal"), sim_config=sim_ov)
+                  phase_mode=sim_ov.get("phase_mode", "free"), sim_config=sim_ov)
         loaders = build_dataloaders(
             "hartmann", data=args.data, data_dir=args.data_dir,
             batch_size=args.batch_size, num_workers=args.num_workers,
